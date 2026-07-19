@@ -97,8 +97,17 @@ function recommendationMap(criteria: AcceptanceCriterion[], evidence: Acceptance
       if (criterion.type === "manual") return false;
       return ["git", "browser", "command", "agent"].includes(item.kind);
     });
-    return [criterion.text, matching.map((item) => item.id)];
+    matching.sort((left, right) => evidenceRank(criterion.type, right) - evidenceRank(criterion.type, left) || right.createdAt.localeCompare(left.createdAt));
+    return [criterion.text, matching.slice(0, 1).map((item) => item.id)];
   }));
+}
+
+function evidenceRank(type: AcceptanceCriterionType, evidence: AcceptanceEvidence): number {
+  const status = evidence.status === "passed" ? 100 : evidence.status === "informational" ? 10 : 0;
+  if (type === "automated") return status + (evidence.kind === "command" && /test|build|typecheck|lint|check/i.test(evidence.title) ? 20 : 0);
+  if (type === "browser") return status;
+  const kind = evidence.kind === "git" ? 40 : evidence.kind === "browser" ? 30 : evidence.kind === "command" ? 20 : 0;
+  return status + kind + (evidence.source === "system_captured" ? 5 : 0);
 }
 
 function isBrowserTool(item: Extract<AgentTranscriptItem, { type: "tool" }>): boolean {

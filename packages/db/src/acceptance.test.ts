@@ -41,6 +41,8 @@ describe("acceptance evidence", () => {
     ]));
     expect(detail.recommendations["测试通过"]).toContain("tool:cmd");
     expect(detail.recommendations["页面正常"]).toContain("tool:web");
+    expect(detail.recommendations["功能完成"]).toEqual(["commit:commit-1"]);
+    expect(Object.values(detail.recommendations).every((items) => items.length <= 1)).toBe(true);
     expect(detail.blockers).toContain("浏览器标准缺少真实浏览器工具记录");
   });
 
