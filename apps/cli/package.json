@@ -1,0 +1,21 @@
+{
+  "name": "@agentforge/cli",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agentforge": "dist/index.cjs"
+  },
+  "scripts": {
+    "build": "tsup && node -e \"require('node:fs').cpSync('../web/dist','dist/web',{recursive:true})\""
+  },
+  "dependencies": {
+    "@agentforge/db": "workspace:*",
+    "@agentforge/server": "workspace:*",
+    "better-sqlite3": "^11.10.0",
+    "commander": "^13.1.0"
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0"
+  }
+}

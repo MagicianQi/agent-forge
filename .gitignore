@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.vite/
+coverage/
+*.db-shm
+*.db-wal
+.env
+.DS_Store
+

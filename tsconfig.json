@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
+    "baseUrl": ".",
+    "paths": {
+      "@agentforge/shared": ["packages/shared/src/index.ts"],
+      "@agentforge/core": ["packages/core/src/index.ts"],
+      "@agentforge/db": ["packages/db/src/index.ts"],
+      "@agentforge/providers": ["packages/providers/src/index.ts"]
+    }
+  },
+  "include": ["apps/**/*.ts", "apps/**/*.tsx", "packages/**/*.ts", "vite.config.ts"],
+  "exclude": ["**/dist", "node_modules", "agentforge"]
+}

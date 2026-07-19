@@ -1,0 +1,29 @@
+{
+  "name": "agentforge",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.15.1",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,magenta \"pnpm --filter @agentforge/server dev\" \"pnpm --filter @agentforge/web dev\"",
+    "build": "pnpm --filter @agentforge/web build && pnpm --filter @agentforge/server build && pnpm --filter @agentforge/cli build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "start": "node apps/cli/dist/index.cjs web",
+    "agentforge": "tsx apps/cli/src/index.ts"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^20.17.30",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}

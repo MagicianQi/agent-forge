@@ -1,0 +1,13 @@
+{
+  "name": "@agentforge/db",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@agentforge/core": "workspace:*",
+    "@agentforge/shared": "workspace:*",
+    "better-sqlite3": "^11.10.0",
+    "drizzle-orm": "^0.43.1"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@agentforge/server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "dev": "tsx watch src/main.ts --no-daemon",
+    "build": "tsup",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@agentforge/core": "workspace:*",
+    "@agentforge/db": "workspace:*",
+    "@agentforge/providers": "workspace:*",
+    "@agentforge/shared": "workspace:*",
+    "@fastify/cors": "^10.0.2",
+    "@fastify/static": "^8.1.1",
+    "@fastify/type-provider-typebox": "^5.1.0",
+    "better-sqlite3": "^11.10.0",
+    "fastify": "^5.3.2"
+  },
+  "devDependencies": {
+    "tsup": "^8.4.0"
+  }
+}
