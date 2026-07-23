@@ -10,6 +10,7 @@ export interface ExecuteContext {
   settingsPath?: string;
   extraArgs?: string[];
   permissionMode?: "yolo" | "bypassPermissions";
+  readOnly?: boolean;
   test?: boolean;
 }
 export interface ProviderAdapter {
@@ -27,7 +28,8 @@ export const claudeProvider: ProviderAdapter = {
     if (context.sessionId) args.push("--resume", context.sessionId);
     if (context.settingsPath) args.push("--settings", context.settingsPath);
     else if (context.model) args.push("--model", context.model);
-    if (context.permissionMode === "bypassPermissions") args.push("--permission-mode", "bypassPermissions");
+    if (context.readOnly) args.push("--permission-mode", "plan");
+    else if (context.permissionMode === "bypassPermissions") args.push("--permission-mode", "bypassPermissions");
     if (context.test) args.push("--no-session-persistence", "--tools", "");
     args.push(...(context.extraArgs ?? []), "-p", context.prompt);
     return { command: "claude", args, cwd: context.workDir };
@@ -79,7 +81,11 @@ export const codexProvider: ProviderAdapter = {
     const args = context.sessionId
       ? ["exec", "resume", "--json", "--skip-git-repo-check"]
       : ["exec", "--json", "--skip-git-repo-check"];
-    if (context.permissionMode === "yolo") args.push("--dangerously-bypass-approvals-and-sandbox");
+    if (context.readOnly) {
+      if (context.sessionId) args.push("-c", 'sandbox_mode="read-only"');
+      else args.push("--sandbox", "read-only");
+    }
+    else if (context.permissionMode === "yolo") args.push("--dangerously-bypass-approvals-and-sandbox");
     else if (!context.sessionId) args.push("--sandbox", context.test ? "read-only" : "workspace-write");
     if (context.model) args.push("--model", context.model);
     if (context.test) args.push("--ephemeral");

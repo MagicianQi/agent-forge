@@ -10,18 +10,23 @@
   "scripts": {
     "dev": "concurrently -n server,web -c blue,magenta \"pnpm --filter @agentforge/server dev\" \"pnpm --filter @agentforge/web dev\"",
     "build": "pnpm --filter @agentforge/web build && pnpm --filter @agentforge/server build && pnpm --filter @agentforge/cli build",
-    "test": "vitest run",
+    "test": "pnpm --filter @agentforge/web test && vitest run --exclude 'apps/web/**'",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "start": "node apps/cli/dist/index.cjs web",
     "agentforge": "tsx apps/cli/src/index.ts"
   },
   "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^20.17.30",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "concurrently": "^9.1.2",
+    "jsdom": "^25.0.1",
+    "msw": "^2.15.0",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",
     "vitest": "^3.1.2"

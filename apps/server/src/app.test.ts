@@ -19,6 +19,44 @@ const modelCatalog: ProviderModelCatalog = {
 };
 
 describe("AgentForge API", () => {
+  it("uses an explicitly mentioned room Agent to execute controlled workspace tools", async () => {
+    const repository = diskRepository();
+    let round = 0;
+    const app = await buildServer({
+      repository, daemon: true, staticDir: false, logger: false, modelCatalog,
+      mainAgentRunner: async () => round++ === 0
+        ? { text: JSON.stringify({ message: "我来创建。", tools: [{ name: "create_issue", arguments: { title: "主 Agent 创建的需求", executionMode: "read_only" } }] }), sessionId: "main-session" }
+        : { text: JSON.stringify({ message: "Issue 已创建并进入待整理。", tools: [] }), sessionId: "main-session" },
+    });
+    servers.push(app);
+    const workspace = repository.ensureDefaultWorkspace();
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "规划 Agent", provider: "codex", model: "gpt-5.6-sol" });
+    const room = repository.ensureChatLobby(workspace.id);
+    const response = await app.inject({ method: "POST", url: `/api/v1/chat/rooms/${room.id}/messages`, payload: { content: "创建一个只读需求", mentionAgentIds: [agent.id] } });
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ message: { content: "创建一个只读需求", mentions: [{ agentId: agent.id, status: "queued" }] } });
+    for (let attempt = 0; attempt < 80 && !repository.listIssues(workspace.id).length; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(repository.listIssues(workspace.id)).toEqual([expect.objectContaining({ title: "主 Agent 创建的需求", executionMode: "read_only" })]);
+    const messages = (await app.inject({ method: "GET", url: `/api/v1/chat/rooms/${room.id}/messages` })).json();
+    expect(messages).toEqual(expect.arrayContaining([expect.objectContaining({ authorType: "agent", authorAgentId: agent.id })]));
+  });
+
+  it("queues a visible conversation instruction for an Issue Agent", async () => {
+    const repository = diskRepository();
+    const app = await buildServer({ repository, daemon: false, staticDir: false, logger: false, modelCatalog });
+    servers.push(app);
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "总控", provider: "codex", model: "gpt-5.6-sol", isPrimary: true });
+    const worker = repository.createAgent({ workspaceId: workspace.id, name: "执行者", provider: "codex", model: "gpt-5.6-sol" });
+    const project = (await app.inject({ method: "POST", url: "/api/v1/projects", payload: { workspaceId: workspace.id, mode: "create", title: "Agent Chat" } })).json();
+    const issue = (await app.inject({ method: "POST", url: "/api/v1/issues", payload: { workspaceId: workspace.id, projectId: project.id, title: "实现协作", assigneeId: worker.id } })).json();
+
+    const response = await app.inject({ method: "POST", url: `/api/v1/agents/${worker.id}/messages`, payload: { workspaceId: workspace.id, issueId: issue.id, content: "先补充失败路径测试" } });
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ user: { content: "先补充失败路径测试", deliveryState: "queued", issue: { id: issue.id }, agent: { id: worker.id } }, assistant: { status: "pending" }, task: { status: "queued" } });
+    expect((await app.inject({ method: "GET", url: `/api/v1/main-agent?workspaceId=${workspace.id}` })).json()).toMatchObject({ participants: expect.arrayContaining([expect.objectContaining({ id: worker.id })]), messages: expect.arrayContaining([expect.objectContaining({ agentId: worker.id, issueId: issue.id })]) });
+  });
+
   it("probes provider models only once per local day across server restarts", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentforge-daily-probe-")); directories.push(directory);
     const database = join(directory, "agentforge.db");
@@ -70,6 +108,9 @@ describe("AgentForge API", () => {
     const projectDetail = await app.inject({ method: "GET", url: `/api/v1/projects/${projectResponse.json().id}` });
     expect(projectDetail.statusCode).toBe(200);
     expect(projectDetail.json()).toMatchObject({ project: { title: "完整交付" }, activeTaskCount: 1, statusCounts: { todo: 1 }, issues: [{ id: issueResponse.json().id }] });
+    const gitDetail = await app.inject({ method: "GET", url: `/api/v1/projects/${projectResponse.json().id}/git` });
+    expect(gitDetail.statusCode).toBe(200);
+    expect(gitDetail.json().activeWork).toEqual([expect.objectContaining({ status: "queued", agent: expect.objectContaining({ id: agent.id, name: "builder" }), issue: expect.objectContaining({ id: issueResponse.json().id }), workspace: { kind: "pending", path: null } })]);
     const modelsResponse = await app.inject({ method: "GET", url: "/api/v1/providers/codex/models" });
     expect(modelsResponse.json()).toEqual([{ id: "gpt-5.6-sol", label: "GPT-5.6-Sol", description: null }]);
     const testResponse = await app.inject({ method: "POST", url: `/api/v1/agents/${agent.id}/test` });
@@ -245,5 +286,28 @@ describe("AgentForge API", () => {
     repository.deleteTask(task.id);
     expect((await app.inject({ method: "DELETE", url: `/api/v1/tasks/${task.id}/permanent`, payload: {} })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: `/api/v1/tasks/${task.id}` })).statusCode).toBe(404);
+  });
+
+  it("serves operational run summaries and paginated debug events", async () => {
+    const repository = diskRepository();
+    const app = await buildServer({ repository, daemon: false, staticDir: false, logger: false, modelCatalog });
+    servers.push(app);
+    const workspace = repository.ensureDefaultWorkspace();
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "ops-runner", provider: "codex", model: "gpt-5.6-sol" });
+    const issue = repository.createIssue({ workspaceId: workspace.id, title: "Inspect run", assigneeId: agent.id });
+    const task = repository.listTasks({ issueId: issue.id })[0]!;
+    repository.insertTaskEvents(task.id, [
+      { type: "message_chunk", payload: { text: "执行结果清晰" } },
+      { type: "raw_provider_event", payload: { noisy: true } },
+    ]);
+
+    const active = await app.inject({ method: "GET", url: `/api/v1/runs?workspaceId=${workspace.id}&scope=active` });
+    expect(active.statusCode).toBe(200);
+    expect(active.json()).toEqual([expect.objectContaining({ taskId: task.id, issue: { id: issue.id, title: "Inspect run" } })]);
+    repository.updateTaskStatus(task.id, "failed", "boom");
+    expect((await app.inject({ method: "GET", url: `/api/v1/runs?workspaceId=${workspace.id}&scope=attention` })).json()).toEqual([expect.objectContaining({ status: "failed", error: "boom" })]);
+    expect((await app.inject({ method: "GET", url: `/api/v1/runs/${task.id}` })).json()).toMatchObject({ resultSummary: "执行结果清晰", eventCount: 4 });
+    const events = await app.inject({ method: "GET", url: `/api/v1/runs/${task.id}/events?limit=1&offset=0&eventType=raw_provider_event` });
+    expect(events.json()).toMatchObject({ total: 1, hasMore: false, items: [{ eventType: "raw_provider_event" }] });
   });
 });

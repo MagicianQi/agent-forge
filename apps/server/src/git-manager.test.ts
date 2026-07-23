@@ -18,6 +18,27 @@ function setup() {
 }
 
 describe("Git project lifecycle", () => {
+  it("runs read-only Issues on the base branch without creating or merging a branch", async () => {
+    const { repository, git, workflow, workspace } = setup();
+    const project = await workflow.createProject({ workspaceId: workspace.id, mode: "create", title: "Read Only Repo" });
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "reader", provider: "codex", model: "test" });
+    const branchesBefore = execFileSync("git", ["-C", project.sourcePath!, "branch", "--format=%(refname:short)"], { encoding: "utf8" });
+    const issue = await workflow.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Explain architecture", executionMode: "read_only", assigneeId: agent.id });
+
+    expect(issue).toMatchObject({ executionMode: "read_only", gitBranch: null, gitBaseCommit: null });
+    expect(await git.prepareReadOnlyWorkspace(project)).toBe(realpathSync(project.sourcePath!));
+    expect(execFileSync("git", ["-C", project.sourcePath!, "branch", "--format=%(refname:short)"], { encoding: "utf8" })).toBe(branchesBefore);
+
+    const task = repository.listTasks({ issueId: issue.id })[0]!;
+    repository.updateTaskStatus(task.id, "completed");
+    const headBefore = await git.currentHead(project.sourcePath!);
+    const accepted = await workflow.acceptIssue(issue.id, "analysis verified", []);
+    expect(accepted.issue).toMatchObject({ status: "done", gitMergedCommit: null });
+    expect(await git.currentHead(project.sourcePath!)).toBe(headBefore);
+    expect(execFileSync("git", ["-C", project.sourcePath!, "branch", "--format=%(refname:short)"], { encoding: "utf8" })).toBe(branchesBefore);
+    repository.close();
+  });
+
   it("creates a managed repository, commits Task work and merges an accepted Issue", async () => {
     const { repository, git, workflow, workspace } = setup();
     const project = await workflow.createProject({ workspaceId: workspace.id, mode: "create", title: "Delivery Repo" });

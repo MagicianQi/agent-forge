@@ -5,9 +5,9 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { extractMentions } from "@agentforge/core";
 import type {
-  AcceptanceCriterionResult, AcceptanceReviewSnapshot, Activity, Agent, AgentCreateInput, AgentHistoryStats, AgentPermanentDeleteResult, AgentProvider, AgentSessionDetail, AgentSessionEventsPage, AgentSessionsPage, AgentSessionSummary, AgentTestResult, AgentUpdateInput, Comment, Issue, IssueAcceptanceDetail, IssueCreateInput,
+  AcceptanceCriterionResult, AcceptanceReviewSnapshot, Activity, Agent, AgentConversationTurn, AgentCreateInput, AgentHistoryStats, AgentPermanentDeleteResult, AgentProvider, AgentSessionDetail, AgentSessionEventsPage, AgentSessionsPage, AgentSessionSummary, AgentTestResult, AgentUpdateInput, ChatMentionDelivery, ChatMessage, ChatMessageAuthorType, ChatMessageStatus, ChatParticipant, ChatRoom, ChatToolCall, Comment, ExecutionRunDetail, ExecutionRunEventsPage, ExecutionRunSummary, Issue, IssueAcceptanceDetail, IssueCreateInput, MainAgentMessage, MainAgentToolCall, MainAgentToolName, MainAgentWorkspace,
   IssueDetail, IssueReview, IssueReviewResult, IssueStatus, IssueUpdateInput, Overview, Project, ProjectCreateInput,
-  GitOperation, PermanentDeleteResult, ProjectDetail, ProjectUpdateInput, Task, TaskEvent, TaskGitCommit, TaskStatus, Workspace,
+  GitOperation, PermanentDeleteResult, ProjectActiveWork, ProjectDetail, ProjectUpdateInput, Task, TaskEvent, TaskGitCommit, TaskStatus, Workspace,
 } from "@agentforge/shared";
 import { MAX_AGENT_CONTEXT_WINDOW } from "@agentforge/shared";
 import * as schema from "./schema.js";
@@ -129,9 +129,13 @@ export class AgentForgeRepository {
 
   ensureDefaultWorkspace(): Workspace {
     const existing = this.sqlite.prepare("SELECT * FROM workspace ORDER BY created_at LIMIT 1").get() as Row | undefined;
-    if (existing) return mapWorkspace(existing);
+    if (existing) {
+      this.ensureChatLobby(existing.id);
+      return mapWorkspace(existing);
+    }
     const id = crypto.randomUUID();
     this.sqlite.prepare("INSERT INTO workspace (id, name, description, created_at) VALUES (?, 'AgentForge', '本地 Agent 工作区', ?)").run(id, timestamp());
+    this.ensureChatLobby(id);
     return this.getWorkspace(id);
   }
 
@@ -157,7 +161,9 @@ export class AgentForgeRepository {
     if (!title) throw new ConflictError("请填写项目名称");
     const id = crypto.randomUUID();
     const sourcePath = this.normalizeProjectSourcePath(input.sourcePath);
-    this.sqlite.prepare("INSERT INTO project (id, workspace_id, title, description, source_path, repository_mode, base_branch, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)").run(id, input.workspaceId, title, input.description?.trim() || null, sourcePath, sourcePath ? "loaded" : null, null, timestamp());
+    const now = timestamp();
+    this.sqlite.prepare("INSERT INTO project (id, workspace_id, title, description, source_path, repository_mode, base_branch, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)").run(id, input.workspaceId, title, input.description?.trim() || null, sourcePath, sourcePath ? "loaded" : null, null, now);
+    this.ensureProjectChatRoom(id);
     this.logActivity(input.workspaceId, null, "system", "web", "project.created", { projectId: id });
     return this.getProject(id);
   }
@@ -168,6 +174,7 @@ export class AgentForgeRepository {
     if (duplicate) throw new ConflictError("该 Git 仓库已经绑定到当前项目");
     const id = crypto.randomUUID();
     this.sqlite.prepare("INSERT INTO project (id, workspace_id, title, description, source_path, repository_mode, base_branch, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'planned', ?)").run(id, input.workspaceId, input.title.trim(), input.description?.trim() || null, input.sourcePath, input.repositoryMode, input.baseBranch, timestamp());
+    this.ensureProjectChatRoom(id);
     this.logActivity(input.workspaceId, null, "system", "web", "project.created", { projectId: id, repositoryMode: input.repositoryMode, baseBranch: input.baseBranch });
     return this.getProject(id);
   }
@@ -200,6 +207,7 @@ export class AgentForgeRepository {
     if (current.deletedAt) throw new ConflictError("已删除项目不能编辑");
     if (input.sourcePath !== undefined && input.sourcePath !== current.sourcePath) throw new ConflictError("项目创建后不能修改 Git 仓库目录");
     this.sqlite.prepare("UPDATE project SET title = ?, description = ?, status = ? WHERE id = ?").run(input.title?.trim() ?? current.title, input.description === undefined ? current.description : input.description, input.status ?? current.status, id);
+    if (input.title?.trim()) this.sqlite.prepare("UPDATE chat_room SET title=? WHERE project_id=?").run(input.title.trim(), id);
     this.logActivity(current.workspaceId, null, "system", "web", "project.updated", { projectId: id });
     return this.getProject(id);
   }
@@ -214,6 +222,7 @@ export class AgentForgeRepository {
       this.sqlite.prepare("UPDATE project SET deleted_at=?, delete_batch_id=?, deleted_by_type='project' WHERE id=?").run(now, batch, id);
       this.sqlite.prepare("UPDATE issue SET deleted_at=?, delete_batch_id=?, deleted_by_type='project', updated_at=? WHERE project_id=? AND deleted_at IS NULL").run(now, batch, now, id);
       this.sqlite.prepare("UPDATE task SET deleted_at=?, delete_batch_id=?, deleted_by_type='project' WHERE issue_id IN (SELECT id FROM issue WHERE project_id=? AND delete_batch_id=?) AND deleted_at IS NULL").run(now, batch, id, batch);
+      this.sqlite.prepare("UPDATE chat_room SET archived_at=? WHERE project_id=?").run(now, id);
       this.insertActivity(project.workspaceId, null, "system", "web", "project.deleted", { projectId: id, batch });
     });
     run();
@@ -229,6 +238,7 @@ export class AgentForgeRepository {
       this.sqlite.prepare("UPDATE project SET deleted_at=NULL, delete_batch_id=NULL, deleted_by_type=NULL WHERE id=?").run(id);
       this.sqlite.prepare("UPDATE issue SET deleted_at=NULL, delete_batch_id=NULL, deleted_by_type=NULL, updated_at=? WHERE project_id=? AND delete_batch_id=?").run(timestamp(), id, batch);
       this.sqlite.prepare("UPDATE task SET deleted_at=NULL, delete_batch_id=NULL, deleted_by_type=NULL WHERE delete_batch_id=? AND issue_id IN (SELECT id FROM issue WHERE project_id=?)").run(batch, id);
+      this.sqlite.prepare("UPDATE chat_room SET archived_at=NULL WHERE project_id=?").run(id);
       this.insertActivity(project.workspaceId, null, "system", "web", "project.restored", { projectId: id, batch });
     });
     run();
@@ -261,6 +271,293 @@ export class AgentForgeRepository {
     return Number((this.sqlite.prepare("SELECT COUNT(*) value FROM task t JOIN issue i ON i.id=t.issue_id WHERE i.project_id=? AND t.deleted_at IS NULL AND t.status IN ('queued','dispatched','running')").get(id) as Row).value);
   }
 
+  ensureChatLobby(workspaceId: string): ChatRoom {
+    const existing = this.sqlite.prepare("SELECT * FROM chat_room WHERE workspace_id=? AND kind='lobby' LIMIT 1").get(workspaceId) as Row | undefined;
+    if (existing) return this.mapChatRoom(existing);
+    this.getWorkspace(workspaceId);
+    const id = `lobby-${workspaceId}`;
+    this.sqlite.prepare("INSERT INTO chat_room (id,workspace_id,kind,title,created_at) VALUES (?,?,'lobby','工作区大厅',?)").run(id, workspaceId, timestamp());
+    return this.getChatRoom(id);
+  }
+
+  ensureProjectChatRoom(projectId: string): ChatRoom {
+    const existing = this.sqlite.prepare("SELECT * FROM chat_room WHERE project_id=? LIMIT 1").get(projectId) as Row | undefined;
+    if (existing) return this.mapChatRoom(existing);
+    const project = this.getProject(projectId);
+    const id = `project-${projectId}`;
+    this.sqlite.prepare("INSERT INTO chat_room (id,workspace_id,project_id,kind,title,archived_at,created_at) VALUES (?,?,?,'project',?,?,?)").run(id, project.workspaceId, projectId, project.title, project.deletedAt, timestamp());
+    return this.getChatRoom(id);
+  }
+
+  listChatRooms(workspaceId: string): ChatRoom[] {
+    this.getWorkspace(workspaceId);
+    this.ensureChatLobby(workspaceId);
+    for (const project of this.listProjects(workspaceId)) this.ensureProjectChatRoom(project.id);
+    const rows = this.sqlite.prepare(`SELECT r.*,p.title project_title,p.source_path,p.base_branch,
+      (SELECT COUNT(*) FROM chat_participant cp WHERE cp.room_id=r.id AND cp.removed_at IS NULL) participant_count,
+      (SELECT MAX(created_at) FROM chat_message cm WHERE cm.room_id=r.id) last_message_at
+      FROM chat_room r LEFT JOIN project p ON p.id=r.project_id
+      WHERE r.workspace_id=? ORDER BY r.kind='lobby' DESC, r.archived_at IS NOT NULL, COALESCE(last_message_at,r.created_at) DESC`).all(workspaceId) as Row[];
+    return rows.map((row) => this.mapChatRoom(row));
+  }
+
+  getChatRoom(id: string): ChatRoom {
+    const row = this.sqlite.prepare(`SELECT r.*,p.title project_title,p.source_path,p.base_branch,
+      (SELECT COUNT(*) FROM chat_participant cp WHERE cp.room_id=r.id AND cp.removed_at IS NULL) participant_count,
+      (SELECT MAX(created_at) FROM chat_message cm WHERE cm.room_id=r.id) last_message_at
+      FROM chat_room r LEFT JOIN project p ON p.id=r.project_id WHERE r.id=?`).get(id) as Row | undefined;
+    if (!row) throw new NotFoundError("聊天室不存在");
+    return this.mapChatRoom(row);
+  }
+
+  listChatParticipants(roomId: string): ChatParticipant[] {
+    this.getChatRoom(roomId);
+    const rows = this.sqlite.prepare("SELECT * FROM chat_participant WHERE room_id=? AND removed_at IS NULL ORDER BY joined_at,agent_id").all(roomId) as Row[];
+    return rows.map((row) => ({ roomId, agentId: row.agent_id, joinedAt: row.joined_at, removedAt: null, agent: this.getAgent(row.agent_id) }));
+  }
+
+  addChatParticipant(roomId: string, agentId: string): ChatParticipant {
+    const room = this.getChatRoom(roomId);
+    if (room.archivedAt) throw new ConflictError("已归档聊天室不能修改成员");
+    const agent = this.getAgent(agentId);
+    if (agent.workspaceId !== room.workspaceId || agent.deletedAt) throw new ConflictError("只能添加当前工作区的可用 Agent");
+    const now = timestamp();
+    this.sqlite.prepare("INSERT INTO chat_participant (room_id,agent_id,joined_at,removed_at) VALUES (?,?,?,NULL) ON CONFLICT(room_id,agent_id) DO UPDATE SET joined_at=excluded.joined_at,removed_at=NULL").run(roomId, agentId, now);
+    return { roomId, agentId, joinedAt: now, removedAt: null, agent };
+  }
+
+  removeChatParticipant(roomId: string, agentId: string): void {
+    const room = this.getChatRoom(roomId);
+    if (room.kind === "lobby") throw new ConflictError("工作区大厅自动包含所有 Agent");
+    if (room.archivedAt) throw new ConflictError("已归档聊天室不能修改成员");
+    const active = this.sqlite.prepare(`SELECT 1 FROM task t JOIN issue i ON i.id=t.issue_id
+      WHERE i.project_id=? AND t.agent_id=? AND t.status IN ('queued','dispatched','running') AND t.deleted_at IS NULL LIMIT 1`).get(room.projectId, agentId);
+    if (active) throw new ConflictError("该 Agent 正在此项目工作，暂不能移出聊天室");
+    this.sqlite.prepare("UPDATE chat_participant SET removed_at=? WHERE room_id=? AND agent_id=? AND removed_at IS NULL").run(timestamp(), roomId, agentId);
+  }
+
+  ensureProjectChatParticipant(projectId: string, agentId: string): ChatParticipant {
+    return this.addChatParticipant(this.ensureProjectChatRoom(projectId).id, agentId);
+  }
+
+  listChatMessages(roomId: string, limit = 50, before?: number): ChatMessage[] {
+    this.getChatRoom(roomId);
+    const rows = this.sqlite.prepare(`SELECT * FROM chat_message WHERE room_id=? ${before ? "AND sequence < ?" : ""}
+      ORDER BY sequence DESC LIMIT ?`).all(...(before ? [roomId, before, Math.min(100, Math.max(1, limit))] : [roomId, Math.min(100, Math.max(1, limit))])) as Row[];
+    return rows.reverse().map((row) => this.mapChatMessage(row));
+  }
+
+  searchChatHistory(roomId: string, search: string, limit = 30): ChatMessage[] {
+    this.getChatRoom(roomId);
+    const value = search.trim();
+    if (!value) return [];
+    const rows = this.sqlite.prepare("SELECT * FROM chat_message WHERE room_id=? AND content LIKE ? ORDER BY sequence DESC LIMIT ?").all(roomId, `%${value}%`, Math.min(100, Math.max(1, limit))) as Row[];
+    return rows.map((row) => this.mapChatMessage(row));
+  }
+
+  getChatMessage(id: string): ChatMessage {
+    const row = this.sqlite.prepare("SELECT * FROM chat_message WHERE id=?").get(id) as Row | undefined;
+    if (!row) throw new NotFoundError("聊天消息不存在");
+    return this.mapChatMessage(row);
+  }
+
+  createChatMessage(input: {
+    roomId: string; authorType: ChatMessageAuthorType; authorAgentId?: string | null; content: string;
+    status?: ChatMessageStatus; replyToId?: string | null; rootMessageId?: string | null;
+    issueId?: string | null; taskId?: string | null; metadata?: Record<string, unknown>;
+  }): ChatMessage {
+    const room = this.getChatRoom(input.roomId);
+    if (room.archivedAt && input.authorType !== "system") throw new ConflictError("已归档聊天室为只读");
+    if (!input.content.trim()) throw new ConflictError("消息内容不能为空");
+    if (input.authorAgentId) {
+      const participant = this.sqlite.prepare("SELECT 1 FROM chat_participant WHERE room_id=? AND agent_id=? AND removed_at IS NULL").get(room.id, input.authorAgentId);
+      if (!participant) throw new ConflictError("Agent 不是该聊天室成员");
+    }
+    const reply = input.replyToId ? this.getChatMessage(input.replyToId) : null;
+    if (reply && reply.roomId !== room.id) throw new ConflictError("不能回复其他聊天室的消息");
+    const id = crypto.randomUUID();
+    const now = timestamp();
+    const run = this.sqlite.transaction(() => {
+      const sequence = Number((this.sqlite.prepare("SELECT COALESCE(MAX(sequence),0)+1 value FROM chat_message WHERE room_id=?").get(room.id) as Row).value);
+      const root = input.rootMessageId ?? reply?.rootMessageId ?? id;
+      this.sqlite.prepare(`INSERT INTO chat_message
+        (id,room_id,sequence,author_type,author_agent_id,content,status,reply_to_id,root_message_id,issue_id,task_id,metadata_json,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, room.id, sequence, input.authorType, input.authorAgentId ?? null, input.content.trim(), input.status ?? "completed", reply?.id ?? null, root, input.issueId ?? reply?.issueId ?? null, input.taskId ?? null, JSON.stringify(input.metadata ?? {}), now, now);
+    });
+    run();
+    return this.getChatMessage(id);
+  }
+
+  updateChatMessage(id: string, input: { content?: string; status?: ChatMessageStatus; metadata?: Record<string, unknown> }): ChatMessage {
+    const current = this.getChatMessage(id);
+    this.sqlite.prepare("UPDATE chat_message SET content=?,status=?,metadata_json=?,updated_at=? WHERE id=?").run(input.content ?? current.content, input.status ?? current.status, JSON.stringify(input.metadata ?? current.metadata), timestamp(), id);
+    return this.getChatMessage(id);
+  }
+
+  queueChatMentions(messageId: string, agentIds: string[], hopCount = 0): ChatMentionDelivery[] {
+    const message = this.getChatMessage(messageId);
+    const unique = [...new Set(agentIds)].slice(0, 3);
+    if (!unique.length) return [];
+    const run = this.sqlite.transaction(() => {
+      unique.forEach((agentId, position) => {
+        const agent = this.getAgent(agentId);
+        const participant = this.sqlite.prepare("SELECT 1 FROM chat_participant WHERE room_id=? AND agent_id=? AND removed_at IS NULL").get(message.roomId, agentId);
+        if (!participant || agent.deletedAt || agent.status === "offline") throw new ConflictError(`${agent.name} 不是该聊天室的可用成员`);
+        if (message.authorAgentId === agentId) throw new ConflictError("Agent 不能 @ 自己");
+        this.sqlite.prepare("INSERT INTO chat_mention (id,message_id,agent_id,position,status,hop_count,created_at,updated_at) VALUES (?,?,?,?,'queued',?,?,?)").run(crypto.randomUUID(), messageId, agentId, position, hopCount, timestamp(), timestamp());
+      });
+      this.sqlite.prepare("UPDATE chat_message SET status='queued',updated_at=? WHERE id=?").run(timestamp(), messageId);
+    });
+    run();
+    return this.getChatMessage(messageId).mentions;
+  }
+
+  claimNextChatMention(): ChatMentionDelivery | null {
+    const row = this.sqlite.prepare(`SELECT cm.* FROM chat_mention cm
+      JOIN chat_message m ON m.id=cm.message_id
+      JOIN agent a ON a.id=cm.agent_id
+      WHERE cm.status='queued' AND a.deleted_at IS NULL AND a.status!='offline'
+        AND NOT EXISTS (SELECT 1 FROM chat_mention prior WHERE prior.message_id=cm.message_id AND prior.position<cm.position AND prior.status IN ('queued','running'))
+        AND NOT EXISTS (SELECT 1 FROM chat_mention running JOIN chat_message rm ON rm.id=running.message_id WHERE running.status='running' AND rm.root_message_id=m.root_message_id)
+      ORDER BY cm.created_at,cm.position LIMIT 1`).get() as Row | undefined;
+    if (!row) return null;
+    const changed = this.sqlite.prepare("UPDATE chat_mention SET status='running',updated_at=? WHERE id=? AND status='queued'").run(timestamp(), row.id);
+    if (!changed.changes) return null;
+    this.sqlite.prepare("UPDATE chat_message SET status='running',updated_at=? WHERE id=?").run(timestamp(), row.message_id);
+    return this.getChatMention(row.id);
+  }
+
+  getChatMention(id: string): ChatMentionDelivery {
+    const row = this.sqlite.prepare("SELECT * FROM chat_mention WHERE id=?").get(id) as Row | undefined;
+    if (!row) throw new NotFoundError("Agent mention 不存在");
+    return this.mapChatMention(row);
+  }
+
+  completeChatMention(id: string, responseMessageId: string | null, error: string | null = null): ChatMentionDelivery {
+    const current = this.getChatMention(id);
+    this.sqlite.prepare("UPDATE chat_mention SET status=?,response_message_id=?,error=?,updated_at=? WHERE id=?").run(error ? "failed" : "completed", responseMessageId, error, timestamp(), id);
+    const pending = this.sqlite.prepare("SELECT 1 FROM chat_mention WHERE message_id=? AND status IN ('queued','running') LIMIT 1").get(current.messageId);
+    this.sqlite.prepare("UPDATE chat_message SET status=?,updated_at=? WHERE id=?").run(pending ? "running" : error ? "failed" : "completed", timestamp(), current.messageId);
+    return this.getChatMention(id);
+  }
+
+  requeueChatMention(id: string): void {
+    const current = this.getChatMention(id);
+    this.sqlite.prepare("UPDATE chat_mention SET status='queued',updated_at=? WHERE id=?").run(timestamp(), id);
+    this.sqlite.prepare("UPDATE chat_message SET status='queued',updated_at=? WHERE id=?").run(timestamp(), current.messageId);
+  }
+
+  retryChatMessage(messageId: string): ChatMessage {
+    const message = this.getChatMessage(messageId);
+    const failed = message.mentions.filter((mention) => mention.status === "failed").map((mention) => mention.agentId).filter(Boolean);
+    if (!failed.length) throw new ConflictError("该消息没有可重试的失败 Agent");
+    const retry = this.createChatMessage({ roomId: message.roomId, authorType: "system", content: "正在重试失败的 Agent 回复。", replyToId: message.id, rootMessageId: message.rootMessageId, issueId: message.issueId, metadata: { retryOf: message.id } });
+    this.queueChatMentions(retry.id, failed, Math.max(0, ...message.mentions.map((mention) => mention.hopCount)));
+    return this.getChatMessage(retry.id);
+  }
+
+  getChatAgentState(roomId: string, agentId: string): { providerSessionId: string | null; lastSeenSequence: number; memorySummary: string | null } {
+    const row = this.sqlite.prepare("SELECT * FROM chat_agent_state WHERE room_id=? AND agent_id=?").get(roomId, agentId) as Row | undefined;
+    return row ? { providerSessionId: row.provider_session_id ?? null, lastSeenSequence: Number(row.last_seen_sequence), memorySummary: row.memory_summary ?? null } : { providerSessionId: null, lastSeenSequence: 0, memorySummary: null };
+  }
+
+  saveChatAgentState(roomId: string, agentId: string, state: { providerSessionId: string | null; lastSeenSequence: number; memorySummary: string | null }): void {
+    this.sqlite.prepare(`INSERT INTO chat_agent_state (room_id,agent_id,provider_session_id,last_seen_sequence,memory_summary,updated_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(room_id,agent_id) DO UPDATE SET provider_session_id=excluded.provider_session_id,last_seen_sequence=excluded.last_seen_sequence,memory_summary=excluded.memory_summary,updated_at=excluded.updated_at`)
+      .run(roomId, agentId, state.providerSessionId, state.lastSeenSequence, state.memorySummary, timestamp());
+  }
+
+  createChatToolCall(messageId: string, name: ChatToolCall["name"], args: Record<string, unknown>, status: ChatToolCall["status"] = "running"): ChatToolCall {
+    this.getChatMessage(messageId);
+    const id = crypto.randomUUID();
+    this.sqlite.prepare("INSERT INTO chat_tool_call (id,message_id,name,arguments_json,status,created_at) VALUES (?,?,?,?,?,?)").run(id, messageId, name, JSON.stringify(args), status, timestamp());
+    return this.getChatToolCall(id);
+  }
+
+  completeChatToolCall(id: string, result: unknown, failed = false): ChatToolCall {
+    this.sqlite.prepare("UPDATE chat_tool_call SET result_json=?,status=?,completed_at=? WHERE id=?").run(JSON.stringify(result ?? null), failed ? "failed" : "completed", timestamp(), id);
+    return this.getChatToolCall(id);
+  }
+
+  cancelChatToolCall(id: string): ChatToolCall {
+    const current = this.getChatToolCall(id);
+    if (current.status !== "awaiting_confirmation") throw new ConflictError("该操作已处理");
+    this.sqlite.prepare("UPDATE chat_tool_call SET status='cancelled',result_json=?,completed_at=? WHERE id=?").run(JSON.stringify({ cancelled: true }), timestamp(), id);
+    return this.getChatToolCall(id);
+  }
+
+  recoverChatMentions(): number {
+    const result = this.sqlite.prepare("UPDATE chat_mention SET status='queued',updated_at=? WHERE status='running'").run(timestamp());
+    this.sqlite.prepare("UPDATE chat_message SET status='queued',updated_at=? WHERE status='running' AND EXISTS (SELECT 1 FROM chat_mention WHERE message_id=chat_message.id AND status='queued')").run(timestamp());
+    return result.changes;
+  }
+
+  completeChatTaskConversation(taskId: string, content: string, failed = false): ChatMessage[] {
+    const task = this.getTask(taskId, true);
+    const rows = this.sqlite.prepare(`SELECT * FROM chat_message
+      WHERE task_id=? AND author_type='system' AND json_extract(metadata_json,'$.delivery')='active_task'
+        AND NOT EXISTS (SELECT 1 FROM chat_message response WHERE response.reply_to_id=chat_message.reply_to_id AND response.author_agent_id=? AND json_extract(response.metadata_json,'$.taskResultFor')=?)
+      ORDER BY sequence`).all(taskId, task.agentId, taskId) as Row[];
+    return rows.map((delivery) => {
+      const source = this.getChatMessage(delivery.reply_to_id);
+      return this.createChatMessage({
+        roomId: delivery.room_id,
+        authorType: "agent",
+        authorAgentId: task.agentId,
+        content,
+        status: failed ? "failed" : "completed",
+        replyToId: source.id,
+        rootMessageId: source.rootMessageId,
+        issueId: task.issueId,
+        taskId,
+        metadata: { taskResultFor: taskId },
+      });
+    });
+  }
+
+  getChatToolCall(id: string): ChatToolCall {
+    const row = this.sqlite.prepare("SELECT * FROM chat_tool_call WHERE id=?").get(id) as Row | undefined;
+    if (!row) throw new NotFoundError("聊天室工具记录不存在");
+    return mapChatToolCall(row);
+  }
+
+  private mapChatRoom(row: Row): ChatRoom {
+    return {
+      id: row.id, workspaceId: row.workspace_id, projectId: row.project_id ?? null, kind: row.kind, title: row.title,
+      archivedAt: row.archived_at ?? null, createdAt: row.created_at, participantCount: Number(row.participant_count ?? 0),
+      lastMessageAt: row.last_message_at ?? null,
+      project: row.project_id ? { id: row.project_id, title: row.project_title ?? row.title, sourcePath: row.source_path ?? null, baseBranch: row.base_branch ?? null } : null,
+    };
+  }
+
+  private mapChatMessage(row: Row): ChatMessage {
+    const agent = row.author_agent_id ? this.getAgent(row.author_agent_id) : null;
+    const mentions = (this.sqlite.prepare("SELECT * FROM chat_mention WHERE message_id=? ORDER BY position").all(row.id) as Row[]).map((mention) => this.mapChatMention(mention));
+    const tools = (this.sqlite.prepare("SELECT * FROM chat_tool_call WHERE message_id=? ORDER BY created_at,rowid").all(row.id) as Row[]).map(mapChatToolCall);
+    return {
+      id: row.id, roomId: row.room_id, sequence: Number(row.sequence), authorType: row.author_type, authorAgentId: row.author_agent_id ?? null,
+      authorName: row.author_type === "user" ? "你" : row.author_type === "system" ? "AgentForge" : agent?.name ?? "已删除 Agent",
+      content: row.content, status: row.status, replyToId: row.reply_to_id ?? null, rootMessageId: row.root_message_id,
+      issueId: row.issue_id ?? null, taskId: row.task_id ?? null,
+      context: { projectId: (parseJson(row.metadata_json, {}) as Record<string, unknown>).projectId as string ?? null, issueId: row.issue_id ?? null, taskId: row.task_id ?? null },
+      metadata: parseJson(row.metadata_json, {}), createdAt: row.created_at, updatedAt: row.updated_at,
+      mentions, tools,
+    };
+  }
+
+  private mapChatMention(row: Row): ChatMentionDelivery {
+    let agent: Agent | null = null;
+    if (row.agent_id) {
+      try { agent = this.getAgent(row.agent_id); } catch { agent = null; }
+    }
+    return {
+      id: row.id, messageId: row.message_id, agentId: row.agent_id ?? "", position: Number(row.position), status: row.status,
+      responseMessageId: row.response_message_id ?? null, error: row.error ?? null, hopCount: Number(row.hop_count ?? 0),
+      createdAt: row.created_at, updatedAt: row.updated_at,
+      agent: { id: row.agent_id ?? "", name: agent?.name ?? "已删除 Agent", provider: agent?.provider ?? "codex", status: agent?.status ?? "offline" },
+    };
+  }
+
   listAgents(workspaceId: string, deleted = false): Agent[] {
     const rows = this.sqlite.prepare(`SELECT a.*, q.plan_type, q.quota_limit, q.quota_used, COUNT(CASE WHEN t.deleted_at IS NULL AND t.status IN ('queued','dispatched','running') THEN 1 END) active_task_count FROM agent a LEFT JOIN agent_quota q ON q.agent_id = a.id LEFT JOIN task t ON t.agent_id = a.id WHERE a.workspace_id = ? AND a.deleted_at IS ${deleted ? "NOT NULL" : "NULL"} GROUP BY a.id ORDER BY ${deleted ? "a.deleted_at" : "a.created_at"} DESC`).all(workspaceId) as Row[];
     return rows.map(mapAgent);
@@ -279,8 +576,10 @@ export class AgentForgeRepository {
     const id = crypto.randomUUID();
     const now = timestamp();
     const run = this.sqlite.transaction(() => {
-      this.sqlite.prepare("INSERT INTO agent (id, workspace_id, name, provider, model, context_window, instructions, task_affinity, status, runtime_config, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)").run(id, input.workspaceId, input.name.trim(), input.provider, input.model.trim(), MAX_AGENT_CONTEXT_WINDOW, input.instructions?.trim() || null, input.taskAffinity?.trim() || null, JSON.stringify(defaultAgentRuntimeConfig(input.provider)), now);
+      this.sqlite.prepare("INSERT INTO agent (id, workspace_id, name, provider, model, context_window, instructions, task_affinity, status, runtime_config, is_primary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, 0, ?)").run(id, input.workspaceId, input.name.trim(), input.provider, input.model.trim(), MAX_AGENT_CONTEXT_WINDOW, input.instructions?.trim() || null, input.taskAffinity?.trim() || null, JSON.stringify(defaultAgentRuntimeConfig(input.provider)), now);
       this.sqlite.prepare("INSERT INTO agent_quota (id, agent_id, plan_type, quota_limit, quota_used, updated_at) VALUES (?, ?, 'unlimited', NULL, 0, ?)").run(crypto.randomUUID(), id, now);
+      const lobby = this.ensureChatLobby(input.workspaceId);
+      this.sqlite.prepare("INSERT INTO chat_participant (room_id,agent_id,joined_at,removed_at) VALUES (?,?,?,NULL) ON CONFLICT(room_id,agent_id) DO UPDATE SET removed_at=NULL").run(lobby.id, id, now);
       this.insertActivity(input.workspaceId, null, "system", "web", "agent.created", { agentId: id });
     });
     run();
@@ -295,9 +594,120 @@ export class AgentForgeRepository {
     if (duplicate) throw new ConflictError("当前工作区已存在同名 Agent");
     const provider = input.provider ?? current.provider;
     const runtimeConfig = provider === current.provider ? current.runtimeConfig : defaultAgentRuntimeConfig(provider);
-    this.sqlite.prepare("UPDATE agent SET name=?, provider=?, model=?, context_window=?, instructions=?, task_affinity=?, runtime_config=? WHERE id=?").run(name, provider, input.model?.trim() ?? current.model, MAX_AGENT_CONTEXT_WINDOW, input.instructions === undefined ? current.instructions : input.instructions || null, input.taskAffinity === undefined ? current.taskAffinity : input.taskAffinity || null, JSON.stringify(runtimeConfig), id);
+    const run = this.sqlite.transaction(() => {
+      this.sqlite.prepare("UPDATE agent SET name=?, provider=?, model=?, context_window=?, instructions=?, task_affinity=?, runtime_config=?, is_primary=0 WHERE id=?").run(name, provider, input.model?.trim() ?? current.model, MAX_AGENT_CONTEXT_WINDOW, input.instructions === undefined ? current.instructions : input.instructions || null, input.taskAffinity === undefined ? current.taskAffinity : input.taskAffinity || null, JSON.stringify(runtimeConfig), id);
+    });
+    run();
     this.logActivity(current.workspaceId, null, "system", "web", "agent.updated", { agentId: id });
     return this.getAgent(id);
+  }
+
+  getPrimaryAgent(workspaceId: string): Agent | null {
+    const row = this.sqlite.prepare(`SELECT a.*, q.plan_type, q.quota_limit, q.quota_used, 0 active_task_count FROM agent a LEFT JOIN agent_quota q ON q.agent_id=a.id WHERE a.workspace_id=? AND a.deleted_at IS NULL AND a.is_primary=1 LIMIT 1`).get(workspaceId) as Row | undefined;
+    return row ? mapAgent(row) : null;
+  }
+
+  getMainAgentWorkspace(workspaceId: string, limit = 100): MainAgentWorkspace {
+    this.getWorkspace(workspaceId);
+    const agent = this.getPrimaryAgent(workspaceId);
+    const rows = this.sqlite.prepare("SELECT * FROM main_agent_message WHERE workspace_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?").all(workspaceId, Math.min(200, Math.max(1, limit))) as Row[];
+    return { agent, participants: this.listAgents(workspaceId), messages: rows.reverse().map((row) => this.mapMainAgentMessage(row)) };
+  }
+
+  createMainAgentMessage(workspaceId: string, agentId: string, role: "user" | "assistant", content: string, status: "pending" | "completed" | "failed", sessionId: string | null = null): MainAgentMessage {
+    this.getWorkspace(workspaceId);
+    const agent = this.getAgent(agentId);
+    if (!agent.isPrimary || agent.workspaceId !== workspaceId || agent.deletedAt) throw new ConflictError("请先配置可用的主 Agent");
+    const id = crypto.randomUUID();
+    this.sqlite.prepare("INSERT INTO main_agent_message (id,workspace_id,agent_id,role,content,status,session_id,created_at) VALUES (?,?,?,?,?,?,?,?)").run(id, workspaceId, agentId, role, content, status, sessionId, timestamp());
+    return this.getMainAgentMessage(id);
+  }
+
+  getMainAgentMessage(id: string): MainAgentMessage {
+    const row = this.sqlite.prepare("SELECT * FROM main_agent_message WHERE id=?").get(id) as Row | undefined;
+    if (!row) throw new NotFoundError("主 Agent 消息不存在");
+    return this.mapMainAgentMessage(row);
+  }
+
+  completeMainAgentMessage(id: string, content: string, sessionId: string | null, error: string | null = null): MainAgentMessage {
+    this.sqlite.prepare("UPDATE main_agent_message SET content=?, status=?, session_id=?, error=? WHERE id=?").run(content, error ? "failed" : "completed", sessionId, error, id);
+    return this.getMainAgentMessage(id);
+  }
+
+  createAgentConversationMessage(workspaceId: string, agentId: string, issueId: string, content: string): AgentConversationTurn {
+    this.getWorkspace(workspaceId);
+    const agent = this.getAgent(agentId);
+    const issue = this.getIssue(issueId);
+    if (agent.workspaceId !== workspaceId || issue.workspaceId !== workspaceId) throw new ConflictError("Agent 和 Issue 必须属于当前工作区");
+    if (agent.deletedAt || agent.status === "offline") throw new ConflictError("该 Agent 当前不可用");
+    if (issue.deletedAt || ["done", "cancelled"].includes(issue.status)) throw new ConflictError("已结束或删除的 Issue 不能继续执行，请先重新打开");
+    if (issue.assigneeId !== agentId) throw new ConflictError("只能向当前负责该 Issue 的 Agent 发送指令");
+    if (!issue.projectId) throw new ConflictError("请先将 Issue 加入项目");
+    const project = this.getProject(issue.projectId);
+    if (project.deletedAt || !project.gitReady) throw new ConflictError("项目尚未完成 Git 设置");
+
+    const tasks = this.listTasks({ issueId }).filter((task) => task.agentId === agentId);
+    let task = tasks.find((item) => ["queued", "dispatched", "running"].includes(item.status)) ?? null;
+    if (!task) {
+      const latest = tasks[0];
+      const taskId = latest ? this.insertTask(agentId, issueId, null, latest.priority) : this.insertTask(agentId, issueId, null, 0);
+      task = this.getTask(taskId);
+      this.logActivity(workspaceId, issueId, "system", "web", latest ? "task.followup_created" : "task.created", { taskId, agentId, source: "agent_conversation" });
+    }
+
+    const now = timestamp();
+    const userId = crypto.randomUUID();
+    const assistantId = crypto.randomUUID();
+    const run = this.sqlite.transaction(() => {
+      this.sqlite.prepare("INSERT INTO main_agent_message (id,workspace_id,agent_id,role,content,status,issue_id,task_id,delivery_state,created_at) VALUES (?,?,?,?,?,'completed',?,?, 'queued',?)").run(userId, workspaceId, agentId, "user", content.trim(), issueId, task!.id, now);
+      const existing = this.sqlite.prepare("SELECT id FROM main_agent_message WHERE task_id=? AND role='assistant' AND status='pending' LIMIT 1").get(task!.id) as Row | undefined;
+      if (!existing) this.sqlite.prepare("INSERT INTO main_agent_message (id,workspace_id,agent_id,role,content,status,issue_id,task_id,delivery_state,created_at) VALUES (?,?,?,?,?,'pending',?,?, 'queued',?)").run(assistantId, workspaceId, agentId, "assistant", "", issueId, task!.id, now);
+    });
+    run();
+    const assistantRow = this.sqlite.prepare("SELECT id FROM main_agent_message WHERE task_id=? AND role='assistant' AND status='pending' ORDER BY created_at,rowid LIMIT 1").get(task.id) as Row;
+    return { user: this.getMainAgentMessage(userId), assistant: this.getMainAgentMessage(assistantRow.id), task, deliveryState: "queued" };
+  }
+
+  claimAgentInstructions(taskId: string): MainAgentMessage[] {
+    const rows = this.sqlite.prepare("SELECT * FROM main_agent_message WHERE task_id=? AND role='user' AND delivery_state='queued' ORDER BY created_at,rowid").all(taskId) as Row[];
+    if (!rows.length) return [];
+    this.sqlite.prepare("UPDATE main_agent_message SET delivery_state='delivered' WHERE task_id=? AND role='user' AND delivery_state='queued'").run(taskId);
+    this.sqlite.prepare("UPDATE main_agent_message SET delivery_state='delivered' WHERE task_id=? AND role='assistant' AND status='pending'").run(taskId);
+    return rows.map((row) => this.mapMainAgentMessage({ ...row, delivery_state: "delivered" }));
+  }
+
+  completeAgentConversationForTask(taskId: string, content: string, sessionId: string | null, error: string | null = null): void {
+    this.sqlite.prepare("UPDATE main_agent_message SET content=?, status=?, session_id=?, error=?, delivery_state='responded' WHERE task_id=? AND role='assistant' AND status='pending'").run(content, error ? "failed" : "completed", sessionId, error, taskId);
+  }
+
+  createMainAgentToolCall(messageId: string, name: MainAgentToolName, args: Record<string, unknown>): MainAgentToolCall {
+    this.getMainAgentMessage(messageId);
+    const id = crypto.randomUUID();
+    this.sqlite.prepare("INSERT INTO main_agent_tool_call (id,message_id,name,arguments_json,status,created_at) VALUES (?,?,?,?, 'running',?)").run(id, messageId, name, JSON.stringify(args), timestamp());
+    return this.getMainAgentToolCall(id);
+  }
+
+  completeMainAgentToolCall(id: string, result: unknown, failed = false): MainAgentToolCall {
+    this.sqlite.prepare("UPDATE main_agent_tool_call SET result_json=?, status=?, completed_at=? WHERE id=?").run(JSON.stringify(result ?? null), failed ? "failed" : "completed", timestamp(), id);
+    return this.getMainAgentToolCall(id);
+  }
+
+  latestMainAgentSession(workspaceId: string, agentId: string): string | null {
+    const row = this.sqlite.prepare("SELECT session_id FROM main_agent_message WHERE workspace_id=? AND agent_id=? AND session_id IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1").get(workspaceId, agentId) as Row | undefined;
+    return row?.session_id ?? null;
+  }
+
+  private getMainAgentToolCall(id: string): MainAgentToolCall {
+    const row = this.sqlite.prepare("SELECT * FROM main_agent_tool_call WHERE id=?").get(id) as Row | undefined;
+    if (!row) throw new NotFoundError("主 Agent 工具记录不存在");
+    return mapMainAgentToolCall(row);
+  }
+
+  private mapMainAgentMessage(row: Row): MainAgentMessage {
+    const tools = (this.sqlite.prepare("SELECT * FROM main_agent_tool_call WHERE message_id=? ORDER BY created_at,rowid").all(row.id) as Row[]).map(mapMainAgentToolCall);
+    const agent = this.getAgent(row.agent_id);
+    const issue = row.issue_id ? this.getIssue(row.issue_id) : null;
+    return { id: row.id, workspaceId: row.workspace_id, agentId: row.agent_id, role: row.role, content: row.content, status: row.status, sessionId: row.session_id ?? null, error: row.error ?? null, issueId: row.issue_id ?? null, taskId: row.task_id ?? null, deliveryState: row.delivery_state ?? null, agent: { id: agent.id, name: agent.name, isPrimary: Boolean(agent.isPrimary) }, issue: issue ? { id: issue.id, title: issue.title } : null, createdAt: row.created_at, tools };
   }
 
   deleteAgent(id: string): Agent {
@@ -311,6 +721,7 @@ export class AgentForgeRepository {
       this.sqlite.prepare("UPDATE issue SET assignee_type=NULL, assignee_id=NULL, updated_at=? WHERE assignee_type='agent' AND assignee_id=?").run(now, id);
       for (const issue of assigned) this.insertActivity(current.workspaceId, issue.id, "system", "web", "issue.unassigned", { agentId: id, reason: "agent.deleted" });
       this.sqlite.prepare("UPDATE agent SET status='offline', deleted_at=? WHERE id=?").run(now, id);
+      this.sqlite.prepare("UPDATE chat_participant SET removed_at=? WHERE agent_id=? AND removed_at IS NULL").run(now, id);
       this.insertActivity(current.workspaceId, null, "system", "web", "agent.deleted", { agentId: id, unassignedIssueCount: assigned.length });
     });
     run();
@@ -323,7 +734,9 @@ export class AgentForgeRepository {
     const duplicate = this.sqlite.prepare("SELECT 1 FROM agent WHERE workspace_id=? AND deleted_at IS NULL AND lower(name)=lower(?) AND id!=?").get(current.workspaceId, current.name, id);
     if (duplicate) throw new ConflictError("当前工作区已有同名 Agent，请先重命名现有 Agent");
     const run = this.sqlite.transaction(() => {
-      this.sqlite.prepare("UPDATE agent SET status='idle', deleted_at=NULL WHERE id=?").run(id);
+      this.sqlite.prepare("UPDATE agent SET status='idle', deleted_at=NULL, is_primary=0 WHERE id=?").run(id);
+      const lobby = this.ensureChatLobby(current.workspaceId);
+      this.sqlite.prepare("INSERT INTO chat_participant (room_id,agent_id,joined_at,removed_at) VALUES (?,?,?,NULL) ON CONFLICT(room_id,agent_id) DO UPDATE SET removed_at=NULL").run(lobby.id, id, timestamp());
       this.insertActivity(current.workspaceId, null, "system", "web", "agent.restored", { agentId: id });
     });
     run();
@@ -345,6 +758,8 @@ export class AgentForgeRepository {
       this.sqlite.prepare("UPDATE git_operation SET task_id=NULL WHERE task_id IN (SELECT id FROM task WHERE agent_id=?)").run(id);
       this.sqlite.prepare("DELETE FROM task WHERE agent_id=?").run(id);
       this.sqlite.prepare("DELETE FROM agent_greeting WHERE agent_id=?").run(id);
+      this.sqlite.prepare("DELETE FROM main_agent_tool_call WHERE message_id IN (SELECT id FROM main_agent_message WHERE agent_id=?)").run(id);
+      this.sqlite.prepare("DELETE FROM main_agent_message WHERE agent_id=?").run(id);
       this.sqlite.prepare("DELETE FROM agent_quota WHERE agent_id=?").run(id);
       this.sqlite.prepare("DELETE FROM activity_log WHERE (actor_type='agent' AND actor_id=?) OR metadata LIKE ?").run(id, idPattern);
       this.sqlite.prepare("DELETE FROM agent WHERE id=?").run(id);
@@ -390,17 +805,22 @@ export class AgentForgeRepository {
   createIssue(input: IssueCreateInput, git: { id?: string; branch?: string | null; worktreePath?: string | null; baseCommit?: string | null } = {}): Issue {
     this.getWorkspace(input.workspaceId);
     if (input.projectId && this.getProject(input.projectId).deletedAt) throw new ConflictError("已删除项目不能创建 Issue");
+    if (input.parentIssueId) {
+      const parent = this.getIssue(input.parentIssueId);
+      if (parent.workspaceId !== input.workspaceId || parent.deletedAt) throw new ConflictError("父 Issue 不属于当前工作区或已删除");
+    }
     if (input.assigneeId) this.assertAgentInWorkspace(input.assigneeId, input.workspaceId);
     const id = git.id ?? crypto.randomUUID();
     const now = timestamp();
     const acceptanceCriteria = validatedAcceptanceCriteria(input.acceptanceCriteria ?? []);
     const position = Number((this.sqlite.prepare("SELECT COALESCE(MAX(position), -1) + 1 value FROM issue WHERE workspace_id=? AND status=?").get(input.workspaceId, input.status ?? "backlog") as Row).value);
     const run = this.sqlite.transaction(() => {
-      this.sqlite.prepare(`INSERT INTO issue (id, workspace_id, project_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, position, due_date, acceptance_criteria, git_branch, git_worktree_path, git_base_commit, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'system', 'web', ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.workspaceId, input.projectId || null, input.title.trim(), input.description?.trim() || null, input.status ?? "backlog", input.priority ?? "medium", input.assigneeId ? "agent" : null, input.assigneeId || null, position, input.dueDate || null, JSON.stringify(acceptanceCriteria), git.branch ?? null, git.worktreePath ?? null, git.baseCommit ?? null, now, now);
+      this.sqlite.prepare(`INSERT INTO issue (id, workspace_id, project_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, position, due_date, acceptance_criteria, execution_mode, git_branch, git_worktree_path, git_base_commit, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'system', 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.workspaceId, input.projectId || null, input.title.trim(), input.description?.trim() || null, input.status ?? "backlog", input.priority ?? "medium", input.assigneeId ? "agent" : null, input.assigneeId || null, input.parentIssueId || null, position, input.dueDate || null, JSON.stringify(acceptanceCriteria), input.executionMode ?? "change", git.branch ?? null, git.worktreePath ?? null, git.baseCommit ?? null, now, now);
       if (input.assigneeId) this.insertTask(input.assigneeId, id, null, 0);
       this.insertActivity(input.workspaceId, id, "system", "web", "issue.created", { assigneeId: input.assigneeId ?? null });
     });
     run();
+    if (input.projectId && input.assigneeId) this.ensureProjectChatParticipant(input.projectId, input.assigneeId);
     if (input.projectId) this.syncProjectProgress(input.projectId);
     return this.getIssue(id);
   }
@@ -409,12 +829,13 @@ export class AgentForgeRepository {
     const current = this.getIssue(id);
     if (current.deletedAt) throw new ConflictError("已删除 Issue 不能编辑");
     if (input.projectId !== undefined && input.projectId !== current.projectId && (current.gitBranch || this.sqlite.prepare("SELECT 1 FROM task WHERE issue_id=? LIMIT 1").get(id))) throw new ConflictError("已创建 Git 分支或 Task 的 Issue 不能移动到其他项目");
+    if (input.executionMode !== undefined && input.executionMode !== current.executionMode && this.sqlite.prepare("SELECT 1 FROM task WHERE issue_id=? LIMIT 1").get(id)) throw new ConflictError("已有 Task 的 Issue 不能修改执行模式");
     if (input.projectId && this.getProject(input.projectId).deletedAt) throw new ConflictError("不能移动到已删除项目");
     if (input.assigneeId) this.assertAgentInWorkspace(input.assigneeId, current.workspaceId);
     const assigneeChanged = input.assigneeId !== undefined && input.assigneeId !== current.assigneeId;
     const acceptanceCriteria = input.acceptanceCriteria === undefined ? current.acceptanceCriteria : validatedAcceptanceCriteria(input.acceptanceCriteria);
     const run = this.sqlite.transaction(() => {
-      this.sqlite.prepare(`UPDATE issue SET title=?, description=?, project_id=?, status=?, priority=?, assignee_type=?, assignee_id=?, position=?, due_date=?, acceptance_criteria=?, updated_at=? WHERE id=?`).run(
+      this.sqlite.prepare(`UPDATE issue SET title=?, description=?, project_id=?, status=?, priority=?, assignee_type=?, assignee_id=?, position=?, due_date=?, acceptance_criteria=?, execution_mode=?, updated_at=? WHERE id=?`).run(
         input.title?.trim() ?? current.title,
         input.description === undefined ? current.description : input.description,
         input.projectId === undefined ? current.projectId : input.projectId,
@@ -425,12 +846,16 @@ export class AgentForgeRepository {
         input.position ?? current.position,
         input.dueDate === undefined ? current.dueDate : input.dueDate,
         JSON.stringify(acceptanceCriteria),
+        input.executionMode ?? current.executionMode,
         timestamp(), id,
       );
       if (assigneeChanged && input.assigneeId && !this.hasActiveTask(id, input.assigneeId)) this.insertTask(input.assigneeId, id, null, 0);
       this.insertActivity(current.workspaceId, id, "system", "web", "issue.updated", input);
     });
     run();
+    const updatedProjectId = input.projectId === undefined ? current.projectId : input.projectId;
+    const updatedAssigneeId = input.assigneeId === undefined ? current.assigneeId : input.assigneeId;
+    if (updatedProjectId && updatedAssigneeId) this.ensureProjectChatParticipant(updatedProjectId, updatedAssigneeId);
     if (current.projectId) this.syncProjectProgress(current.projectId);
     if (input.projectId && input.projectId !== current.projectId) this.syncProjectProgress(input.projectId);
     return this.getIssue(id);
@@ -440,6 +865,13 @@ export class AgentForgeRepository {
     const current = this.getIssue(id);
     if (current.deletedAt) throw new ConflictError("已删除 Issue 不能配置 Git");
     this.sqlite.prepare("UPDATE issue SET git_branch=?, git_worktree_path=?, git_base_commit=?, updated_at=? WHERE id=?").run(git.branch, git.worktreePath, git.baseCommit, timestamp(), id);
+    return this.getIssue(id);
+  }
+
+  clearIssueGit(id: string): Issue {
+    const current = this.getIssue(id);
+    if (current.deletedAt) throw new ConflictError("已删除 Issue 不能配置 Git");
+    this.sqlite.prepare("UPDATE issue SET git_branch=NULL, git_worktree_path=NULL, git_base_commit=NULL, git_merged_commit=NULL, git_merged_at=NULL, updated_at=? WHERE id=?").run(timestamp(), id);
     return this.getIssue(id);
   }
 
@@ -620,7 +1052,7 @@ export class AgentForgeRepository {
     if (mentions.length) {
       if (!issue.projectId) throw new ConflictError("无项目 Issue 不能通过 @mention 创建 Task");
       const project = this.getProject(issue.projectId);
-      if (!project.gitReady || project.deletedAt || !issue.gitBranch) throw new ConflictError("项目或 Issue 尚未完成 Git 设置");
+      if (!project.gitReady || project.deletedAt || (issue.executionMode === "change" && !issue.gitBranch)) throw new ConflictError("项目或 Issue 尚未完成 Git 设置");
     }
     const taskIds: string[] = [];
     const run = this.sqlite.transaction(() => {
@@ -646,6 +1078,105 @@ export class AgentForgeRepository {
     if (filters.status) { where.push("t.status=?"); values.push(filters.status); }
     const sql = `SELECT t.*, a.name agent_name, a.deleted_at agent_deleted_at, i.title issue_title FROM task t JOIN agent a ON a.id=t.agent_id JOIN issue i ON i.id=t.issue_id ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY t.created_at DESC, t.rowid DESC`;
     return (this.sqlite.prepare(sql).all(...values) as Row[]).map(mapTask);
+  }
+
+  listExecutionRuns(workspaceId: string, scope: "active" | "attention"): ExecutionRunSummary[] {
+    const tasks = this.listTasks({ workspaceId });
+    const latestByIssue = new Map<string, Task>();
+    for (const task of tasks) if (!latestByIssue.has(task.issueId)) latestByIssue.set(task.issueId, task);
+    const candidates = scope === "active"
+      ? tasks.filter((task) => ["queued", "dispatched", "running"].includes(task.status))
+      : [...latestByIssue.values()].filter((task) => task.status === "failed");
+    return candidates.flatMap((task) => {
+      const issue = this.getIssue(task.issueId);
+      if (issue.deletedAt) return [];
+      const project = issue.projectId ? this.getProject(issue.projectId) : null;
+      if (project?.deletedAt) return [];
+      const agent = this.getAgent(task.agentId);
+      return [{
+        taskId: task.id,
+        status: task.status,
+        priority: task.priority,
+        sessionId: task.sessionId,
+        workDir: task.workDir,
+        branch: issue.executionMode === "read_only" ? project?.baseBranch ?? null : issue.gitBranch,
+        createdAt: task.createdAt,
+        dispatchedAt: task.dispatchedAt,
+        startedAt: task.startedAt,
+        completedAt: task.completedAt,
+        error: task.error,
+        deletedAt: task.deletedAt,
+        deletedByType: task.deletedByType,
+        issue: { id: issue.id, title: issue.title },
+        project: project ? { id: project.id, title: project.title } : null,
+        agent: { id: agent.id, name: agent.name, provider: agent.provider, model: agent.model },
+      }];
+    });
+  }
+
+  getExecutionRun(taskId: string): ExecutionRunDetail {
+    const task = this.getTask(taskId);
+    const summary = this.executionRunSummary(task);
+    const events = this.listTaskEvents(taskId);
+    const transcript = buildAgentTranscript([task], events);
+    const lastMessage = transcript.filter((item) => item.type === "message" && item.role === "agent").at(-1);
+    const delivery = transcript.filter((item) => item.type === "delivery").at(-1);
+    const resultSummary = lastMessage?.type === "message" ? lastMessage.text : taskResultText(task.result);
+    return {
+      ...summary,
+      resultSummary,
+      tools: transcript.filter((item) => item.type === "tool").map((item) => ({
+        id: item.id,
+        name: item.name,
+        summary: item.summary,
+        status: item.status,
+        input: item.input,
+        output: item.output,
+        createdAt: item.createdAt,
+        updatedAt: item.updatedAt,
+      })),
+      delivery: delivery?.type === "delivery" ? delivery.evidence : null,
+      gitCommits: this.listTaskGitCommits(taskId),
+      eventCount: events.length,
+    };
+  }
+
+  listExecutionRunEvents(taskId: string, limit = 50, offset = 0, eventType?: string): ExecutionRunEventsPage {
+    this.getTask(taskId);
+    const all = this.listTaskEvents(taskId);
+    const filtered = eventType ? all.filter((event) => event.eventType === eventType) : all;
+    return {
+      items: filtered.slice(offset, offset + limit),
+      total: filtered.length,
+      limit,
+      offset,
+      hasMore: offset + limit < filtered.length,
+      eventTypes: [...new Set(all.map((event) => event.eventType))].sort(),
+    };
+  }
+
+  private executionRunSummary(task: Task): ExecutionRunSummary {
+    const issue = this.getIssue(task.issueId);
+    const project = issue.projectId ? this.getProject(issue.projectId) : null;
+    const agent = this.getAgent(task.agentId);
+    return {
+      taskId: task.id,
+      status: task.status,
+      priority: task.priority,
+      sessionId: task.sessionId,
+      workDir: task.workDir,
+      branch: issue.executionMode === "read_only" ? project?.baseBranch ?? null : issue.gitBranch,
+      createdAt: task.createdAt,
+      dispatchedAt: task.dispatchedAt,
+      startedAt: task.startedAt,
+      completedAt: task.completedAt,
+      error: task.error,
+      deletedAt: task.deletedAt,
+      deletedByType: task.deletedByType,
+      issue: { id: issue.id, title: issue.title },
+      project: project ? { id: project.id, title: project.title } : null,
+      agent: { id: agent.id, name: agent.name, provider: agent.provider, model: agent.model },
+    };
   }
 
   getTask(id: string, withEvents = false): Task {
@@ -675,7 +1206,7 @@ export class AgentForgeRepository {
     if (!issue.projectId) throw new ConflictError("请先将 Issue 加入 Git 项目，再重试 Task");
     const project = this.getProject(issue.projectId);
     if (project.deletedAt) throw new ConflictError("已删除项目的 Task 不能重试");
-    if (!project.gitReady || !issue.gitBranch) throw new ConflictError("项目或 Issue 尚未完成 Git 设置");
+    if (!project.gitReady || (issue.executionMode === "change" && !issue.gitBranch)) throw new ConflictError("项目或 Issue 尚未完成 Git 设置");
     if (!['failed', 'cancelled', 'completed'].includes(task.status)) throw new ConflictError("只有终态 Task 可以重试");
     const newId = this.insertTask(task.agentId, task.issueId, null, priority ?? task.priority);
     this.logActivity(issue.workspaceId, issue.id, "system", "web", "task.retried", { fromTaskId: id, taskId: newId });
@@ -902,6 +1433,31 @@ export class AgentForgeRepository {
   hasActiveTask(issueId: string, agentId: string): boolean { return Boolean(this.sqlite.prepare("SELECT 1 FROM task WHERE issue_id=? AND agent_id=? AND deleted_at IS NULL AND status IN ('queued','dispatched','running') LIMIT 1").get(issueId, agentId)); }
   hasAnyActiveTask(issueId: string): boolean { return Boolean(this.sqlite.prepare("SELECT 1 FROM task WHERE issue_id=? AND deleted_at IS NULL AND status IN ('queued','dispatched','running') LIMIT 1").get(issueId)); }
   hasActiveProjectTask(projectId: string): boolean { return Boolean(this.sqlite.prepare("SELECT 1 FROM task t JOIN issue i ON i.id=t.issue_id WHERE i.project_id=? AND t.deleted_at IS NULL AND i.deleted_at IS NULL AND t.status IN ('queued','dispatched','running') LIMIT 1").get(projectId)); }
+  listProjectActiveWork(projectId: string): ProjectActiveWork[] {
+    this.getProject(projectId);
+    const rows = this.sqlite.prepare(`SELECT
+      t.id task_id, t.status task_status, t.created_at task_created_at, t.dispatched_at, t.started_at, t.work_dir,
+      a.id agent_id, a.name agent_name, a.provider agent_provider, a.model agent_model, a.status agent_status,
+      i.id issue_id, i.title issue_title, i.execution_mode, i.git_branch,
+      p.source_path, p.base_branch
+      FROM task t
+      JOIN issue i ON i.id=t.issue_id
+      JOIN project p ON p.id=i.project_id
+      JOIN agent a ON a.id=t.agent_id
+      WHERE p.id=? AND p.deleted_at IS NULL AND i.deleted_at IS NULL AND t.deleted_at IS NULL AND a.deleted_at IS NULL
+        AND t.status IN ('queued','dispatched','running')
+      ORDER BY CASE t.status WHEN 'running' THEN 0 WHEN 'dispatched' THEN 1 ELSE 2 END, COALESCE(t.started_at,t.dispatched_at,t.created_at), t.rowid`).all(projectId) as Row[];
+    return rows.map((row) => ({
+      taskId: row.task_id,
+      status: row.task_status,
+      createdAt: row.task_created_at,
+      dispatchedAt: row.dispatched_at ?? null,
+      startedAt: row.started_at ?? null,
+      agent: { id: row.agent_id, name: row.agent_name, provider: row.agent_provider, model: row.agent_model, status: row.agent_status },
+      issue: { id: row.issue_id, title: row.issue_title, executionMode: row.execution_mode === "read_only" ? "read_only" : "change", branch: row.execution_mode === "read_only" ? row.base_branch ?? null : row.git_branch ?? null },
+      workspace: { kind: !row.work_dir ? "pending" : row.source_path === row.work_dir ? "project_root" : "worktree", path: row.work_dir ?? null },
+    }));
+  }
   quotaForAgent(agentId: string): { planType: string; used: number; limit: number | null } {
     const row = this.sqlite.prepare("SELECT plan_type, quota_used, quota_limit FROM agent_quota WHERE agent_id=?").get(agentId) as Row | undefined;
     if (!row) return { planType: "unlimited", used: 0, limit: null };
@@ -1011,14 +1567,25 @@ export class AgentForgeRepository {
 
 function mapWorkspace(row: Row): Workspace { return { id: row.id, name: row.name, description: row.description ?? null, createdAt: row.created_at }; }
 function mapProject(row: Row): Project { return { id: row.id, workspaceId: row.workspace_id, title: row.title, description: row.description ?? null, sourcePath: row.source_path ?? null, repositoryMode: row.repository_mode ?? null, baseBranch: row.base_branch ?? null, gitReady: Boolean(row.source_path && row.repository_mode && row.base_branch), status: row.status, leadType: row.lead_type ?? null, leadId: row.lead_id ?? null, createdAt: row.created_at, deletedAt: row.deleted_at ?? null, deletedByType: row.deleted_by_type ?? null, issueCount: Number(row.issue_count ?? 0), completedCount: Number(row.completed_count ?? 0) }; }
-function mapAgent(row: Row): Agent { return { id: row.id, workspaceId: row.workspace_id, name: row.name, provider: row.provider, model: row.model, contextWindow: Number(row.context_window), instructions: row.instructions ?? null, taskAffinity: row.task_affinity ?? null, status: row.status, runtimeConfig: parseJson(row.runtime_config, {}), createdAt: row.created_at, deletedAt: row.deleted_at ?? null, quota: { planType: row.plan_type ?? "unlimited", quotaUsed: Number(row.quota_used ?? 0), quotaLimit: row.quota_limit === null || row.quota_limit === undefined ? null : Number(row.quota_limit) }, activeTaskCount: Number(row.active_task_count ?? 0) }; }
+function mapAgent(row: Row): Agent { return { id: row.id, workspaceId: row.workspace_id, name: row.name, provider: row.provider, model: row.model, contextWindow: Number(row.context_window), instructions: row.instructions ?? null, taskAffinity: row.task_affinity ?? null, status: row.status, runtimeConfig: parseJson(row.runtime_config, {}), createdAt: row.created_at, deletedAt: row.deleted_at ?? null, isPrimary: Boolean(row.is_primary), quota: { planType: row.plan_type ?? "unlimited", quotaUsed: Number(row.quota_used ?? 0), quotaLimit: row.quota_limit === null || row.quota_limit === undefined ? null : Number(row.quota_limit) }, activeTaskCount: Number(row.active_task_count ?? 0) }; }
+function mapMainAgentToolCall(row: Row): MainAgentToolCall { return { id: row.id, messageId: row.message_id, name: row.name, arguments: parseJson(row.arguments_json, {}), result: parseJson(row.result_json, null), status: row.status, createdAt: row.created_at, completedAt: row.completed_at ?? null }; }
+function mapChatToolCall(row: Row): ChatToolCall { return { id: row.id, messageId: row.message_id, name: row.name, arguments: parseJson(row.arguments_json, {}), result: parseJson(row.result_json, null), status: row.status, createdAt: row.created_at, completedAt: row.completed_at ?? null }; }
 function defaultAgentRuntimeConfig(provider: AgentProvider): Record<string, string> { return { permissionMode: provider === "codex" ? "yolo" : "bypassPermissions" }; }
-function mapIssue(row: Row): Issue { return { id: row.id, workspaceId: row.workspace_id, projectId: row.project_id ?? null, title: row.title, description: row.description ?? null, status: row.status, priority: row.priority, assigneeType: row.assignee_type ?? null, assigneeId: row.assignee_id ?? null, creatorType: row.creator_type, creatorId: row.creator_id, parentIssueId: row.parent_issue_id ?? null, position: Number(row.position ?? 0), dueDate: row.due_date ?? null, acceptanceCriteria: normalizeAcceptanceCriteria(parseJson<unknown[]>(row.acceptance_criteria, [])), gitBranch: row.git_branch ?? null, gitWorktreePath: row.git_worktree_path ?? null, gitBaseCommit: row.git_base_commit ?? null, gitMergedCommit: row.git_merged_commit ?? null, gitMergedAt: row.git_merged_at ?? null, createdAt: row.created_at, updatedAt: row.updated_at, deletedAt: row.deleted_at ?? null, deletedByType: row.deleted_by_type ?? null, assigneeName: row.assignee_name ?? null, projectTitle: row.project_title ?? null }; }
+function mapIssue(row: Row): Issue { return { id: row.id, workspaceId: row.workspace_id, projectId: row.project_id ?? null, title: row.title, description: row.description ?? null, status: row.status, priority: row.priority, assigneeType: row.assignee_type ?? null, assigneeId: row.assignee_id ?? null, creatorType: row.creator_type, creatorId: row.creator_id, parentIssueId: row.parent_issue_id ?? null, position: Number(row.position ?? 0), dueDate: row.due_date ?? null, acceptanceCriteria: normalizeAcceptanceCriteria(parseJson<unknown[]>(row.acceptance_criteria, [])), executionMode: row.execution_mode === "read_only" ? "read_only" : "change", gitBranch: row.git_branch ?? null, gitWorktreePath: row.git_worktree_path ?? null, gitBaseCommit: row.git_base_commit ?? null, gitMergedCommit: row.git_merged_commit ?? null, gitMergedAt: row.git_merged_at ?? null, createdAt: row.created_at, updatedAt: row.updated_at, deletedAt: row.deleted_at ?? null, deletedByType: row.deleted_by_type ?? null, assigneeName: row.assignee_name ?? null, projectTitle: row.project_title ?? null }; }
 function mapIssueReview(row: Row): IssueReview { return { id: row.id, issueId: row.issue_id, taskId: row.task_id ?? null, retryTaskId: row.retry_task_id ?? null, decision: row.decision, criteria: parseJson<string[]>(row.criteria, []), evidence: parseJson<AcceptanceReviewSnapshot | null>(row.evidence_json, null), note: row.note ?? null, actorType: row.actor_type, actorId: row.actor_id, createdAt: row.created_at }; }
 function mapComment(row: Row): Comment { return { id: row.id, issueId: row.issue_id, authorType: row.author_type, authorId: row.author_id, content: row.content, type: row.type, parentId: row.parent_id ?? null, createdAt: row.created_at, authorName: row.author_name ?? "AgentForge" }; }
 function mapTask(row: Row): Task { return { id: row.id, agentId: row.agent_id, issueId: row.issue_id, status: row.status, priority: Number(row.priority ?? 0), triggerCommentId: row.trigger_comment_id ?? null, sessionId: row.session_id ?? null, workDir: row.work_dir ?? null, gitHeadBefore: row.git_head_before ?? null, gitHeadAfter: row.git_head_after ?? null, dispatchedAt: row.dispatched_at ?? null, startedAt: row.started_at ?? null, completedAt: row.completed_at ?? null, error: row.error ?? null, result: parseJson(row.result, null), createdAt: row.created_at, deletedAt: row.deleted_at ?? null, deletedByType: row.deleted_by_type ?? null, agentName: row.agent_name, agentDeletedAt: row.agent_deleted_at ?? null, issueTitle: row.issue_title }; }
 function mapTaskEvent(row: Row): TaskEvent { return { id: row.id, taskId: row.task_id, eventType: row.event_type, payload: parseJson(row.payload, row.payload), createdAt: row.created_at }; }
 function mapTaskGitCommit(row: Row): TaskGitCommit { return { id: row.id, taskId: row.task_id, commitSha: row.commit_sha, ordinal: Number(row.ordinal), subject: row.subject, authorName: row.author_name ?? null, authoredAt: row.authored_at ?? null, systemGenerated: Boolean(row.system_generated), createdAt: row.created_at }; }
+function taskResultText(result: unknown): string | null {
+  if (typeof result === "string" && result.trim()) return result.trim();
+  if (!result || typeof result !== "object") return null;
+  const value = result as Record<string, unknown>;
+  for (const key of ["message", "summary", "text", "result"]) {
+    if (typeof value[key] === "string" && value[key].trim()) return value[key].trim();
+  }
+  return null;
+}
 function mapGitOperation(row: Row): GitOperation { return { id: row.id, projectId: row.project_id, issueId: row.issue_id ?? null, taskId: row.task_id ?? null, kind: row.kind, status: row.status, cwd: row.cwd, command: parseJson<string[]>(row.command_json, []), stdout: row.stdout ?? null, stderr: row.stderr ?? null, headBefore: row.head_before ?? null, headAfter: row.head_after ?? null, createdAt: row.created_at, completedAt: row.completed_at ?? null }; }
 function mapActivity(row: Row): Activity { return { id: row.id, workspaceId: row.workspace_id, issueId: row.issue_id ?? null, actorType: row.actor_type, actorId: row.actor_id, action: row.action, metadata: parseJson(row.metadata, {}), createdAt: row.created_at, actorName: row.actor_name, issueTitle: row.issue_title ?? null }; }
 

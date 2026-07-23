@@ -26,6 +26,47 @@ const catalog: ProviderModelCatalog = {
 };
 
 describe("orchestrator event persistence", () => {
+  it("keeps read-only Issues on the project root and fails any repository mutation", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentforge-read-only-"));
+    directories.push(directory);
+    const executable = join(directory, "codex");
+    const source = join(directory, "repo"); mkdirSync(source);
+    writeFileSync(executable, `#!/bin/sh
+printf '%s\n' "$@" > "${executable}.args"
+printf '%s\n' 'forbidden' > "$PWD/forbidden.txt"
+printf '%s\n' '{"type":"item.completed","item":{"id":"message","type":"agent_message","text":"done"}}'
+exit 0
+`);
+    chmodSync(executable, 0o755);
+    execFileSync("git", ["init", "-q", "-b", "main", source]);
+    execFileSync("git", ["-C", source, "config", "user.email", "agentforge@example.invalid"]);
+    execFileSync("git", ["-C", source, "config", "user.name", "AgentForge Test"]);
+    execFileSync("git", ["-C", source, "commit", "--allow-empty", "-qm", "baseline"]);
+    process.env.PATH = `${directory}:${originalPath ?? ""}`;
+    process.env.AGENTFORGE_DIR = directory;
+
+    const repository = new AgentForgeRepository({ path: join(directory, "state", "agentforge.db") });
+    const git = new GitManager(repository); const workflow = new AgentForgeWorkflow(repository, git);
+    const workspace = repository.ensureDefaultWorkspace();
+    const project = repository.createGitProject({ workspaceId: workspace.id, title: "Read only", sourcePath: realpathSync(source), repositoryMode: "loaded", baseBranch: "main" });
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "reader", provider: "codex", model: "test-model" });
+    const issue = await workflow.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Inspect only", executionMode: "read_only", assigneeId: agent.id });
+    const task = repository.listTasks({ issueId: issue.id })[0]!;
+    const orchestrator = new Orchestrator(repository, new EventHub(), { intervalMs: 10 }, catalog, git);
+    orchestrator.start();
+    await waitFor(() => ["completed", "failed"].includes(repository.getTask(task.id).status));
+    await orchestrator.stop();
+
+    const failed = repository.getTask(task.id, true);
+    expect(failed).toMatchObject({ status: "failed", workDir: realpathSync(source) });
+    expect(failed.error).toContain("只读查询修改了项目文件");
+    expect(failed.events?.find((event) => event.eventType === "delivery_evidence")?.payload).toMatchObject({ files: [{ path: "forbidden.txt", change: "added" }] });
+    expect(issue.gitBranch).toBeNull();
+    expect(execFileSync("git", ["-C", source, "branch", "--show-current"], { encoding: "utf8" }).trim()).toBe("main");
+    expect(execFileSync("sh", ["-c", `grep -F -- '--sandbox' '${executable}.args' && grep -F -- 'read-only' '${executable}.args'`], { encoding: "utf8" })).toContain("read-only");
+    repository.close();
+  });
+
   it("persists prompt, lifecycle, normalized events, raw JSON and stderr", async () => {
     const directory = mkdtempSync(join(tmpdir(), "agentforge-provider-"));
     directories.push(directory);
@@ -81,6 +122,59 @@ exit 0
     });
     expect(completed.gitCommits).toHaveLength(1);
     expect(completed.events!.filter((event) => event.eventType === "raw_provider_event")).toHaveLength(6);
+    repository.close();
+  });
+
+  it("delivers guidance sent during execution by resuming the same Agent session", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "agentforge-guidance-"));
+    directories.push(directory);
+    const executable = join(directory, "codex");
+    const counter = join(directory, "calls");
+    const source = join(directory, "repo"); mkdirSync(source);
+    writeFileSync(executable, `#!/bin/sh
+count=0
+[ -f "${counter}" ] && count=$(cat "${counter}")
+count=$((count + 1))
+printf '%s' "$count" > "${counter}"
+if [ "$count" -eq 1 ]; then
+  sleep 0.2
+  printf '%s\n' '{"type":"thread.started","thread_id":"guided-session"}'
+  printf '%s\n' '{"type":"item.completed","item":{"id":"message-1","type":"agent_message","text":"first step"}}'
+else
+  printf '%s\n' '{"type":"item.completed","item":{"id":"message-2","type":"agent_message","text":"已按补充指令继续处理"}}'
+fi
+exit 0
+`);
+    chmodSync(executable, 0o755);
+    execFileSync("git", ["init", "-q", "-b", "main", source]);
+    execFileSync("git", ["-C", source, "config", "user.email", "agentforge@example.invalid"]);
+    execFileSync("git", ["-C", source, "config", "user.name", "AgentForge Test"]);
+    execFileSync("git", ["-C", source, "commit", "--allow-empty", "-qm", "baseline"]);
+    process.env.PATH = `${directory}:${originalPath ?? ""}`;
+    process.env.AGENTFORGE_DIR = directory;
+
+    const repository = new AgentForgeRepository({ path: join(directory, "state", "agentforge.db") });
+    const git = new GitManager(repository); const workflow = new AgentForgeWorkflow(repository, git);
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "primary", provider: "codex", model: "test-model", isPrimary: true });
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "worker", provider: "codex", model: "test-model" });
+    const project = repository.createGitProject({ workspaceId: workspace.id, title: "Guided", sourcePath: realpathSync(source), repositoryMode: "loaded", baseBranch: "main" });
+    const issue = await workflow.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Continue live", assigneeId: agent.id });
+    const task = repository.listTasks({ issueId: issue.id })[0]!;
+    const orchestrator = new Orchestrator(repository, new EventHub(), { intervalMs: 10 }, catalog, git);
+    orchestrator.start();
+    await waitFor(() => repository.getTask(task.id).status === "running");
+    repository.createAgentConversationMessage(workspace.id, agent.id, issue.id, "补充失败路径测试");
+    await waitFor(() => ["completed", "failed"].includes(repository.getTask(task.id).status));
+    await orchestrator.stop();
+
+    expect(repository.getTask(task.id)).toMatchObject({ status: "completed", sessionId: "guided-session" });
+    expect(Number(execFileSync("cat", [counter], { encoding: "utf8" }))).toBe(2);
+    expect(repository.listTaskEvents(task.id).filter((event) => event.eventType === "user_message").map((event) => JSON.stringify(event.payload)).join("\n")).toContain("补充失败路径测试");
+    expect(repository.getMainAgentWorkspace(workspace.id).messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ role: "user", deliveryState: "delivered", content: "补充失败路径测试" }),
+      expect.objectContaining({ role: "assistant", deliveryState: "responded", content: "已按补充指令继续处理" }),
+    ]));
     repository.close();
   });
 

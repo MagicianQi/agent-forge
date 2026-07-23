@@ -27,12 +27,36 @@ describe("legacy SQLite upgrade", () => {
     expect(repository.getAgent("a1").quota?.planType).toBe("unlimited");
     expect(repository.getAgent("a1").contextWindow).toBe(1_000_000);
     expect(repository.getAgent("a1").runtimeConfig).toEqual({ permissionMode: "yolo" });
-    expect((repository.sqlite.prepare("SELECT COUNT(*) count FROM schema_migrations").get() as { count: number }).count).toBe(11);
+    expect((repository.sqlite.prepare("SELECT COUNT(*) count FROM schema_migrations").get() as { count: number }).count).toBe(migrations.length);
     repository.close();
   });
 });
 
 describe("agent soft deletion and history", () => {
+  it("persists a shared lobby while keeping Agent sessions isolated", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    const first = repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "gpt-5.5", isPrimary: true });
+    const second = repository.createAgent({ workspaceId: workspace.id, name: "lead-2", provider: "claude", model: "vendor", isPrimary: true });
+    expect(first.isPrimary).toBe(false);
+    expect(second.isPrimary).toBe(false);
+    expect(repository.getPrimaryAgent(workspace.id)).toBeNull();
+    const lobby = repository.ensureChatLobby(workspace.id);
+    expect(repository.listChatParticipants(lobby.id).map((item) => item.agentId)).toEqual(expect.arrayContaining([first.id, second.id]));
+    const user = repository.createChatMessage({ roomId: lobby.id, authorType: "user", content: "列出项目" });
+    repository.queueChatMentions(user.id, [second.id]);
+    const mention = repository.claimNextChatMention()!;
+    const assistant = repository.createChatMessage({ roomId: lobby.id, authorType: "agent", authorAgentId: second.id, content: "当前有一个项目。", replyToId: user.id });
+    const call = repository.createChatToolCall(assistant.id, "list_projects", {});
+    repository.completeChatToolCall(call.id, [{ title: "Demo" }]);
+    repository.completeChatMention(mention.id, assistant.id);
+    repository.saveChatAgentState(lobby.id, second.id, { providerSessionId: "session-chat", lastSeenSequence: assistant.sequence, memorySummary: "已检查项目" });
+    expect(repository.listChatMessages(lobby.id)).toMatchObject([{ content: "列出项目" }, { content: "当前有一个项目。", tools: [{ name: "list_projects", status: "completed" }] }]);
+    expect(repository.getChatAgentState(lobby.id, first.id).providerSessionId).toBeNull();
+    expect(repository.getChatAgentState(lobby.id, second.id)).toMatchObject({ providerSessionId: "session-chat", memorySummary: "已检查项目" });
+    repository.close();
+  });
+
   it("creates Agents with provider-specific maximum permissions", () => {
     const repository = new AgentForgeRepository({ path: ":memory:" });
     const workspace = repository.ensureDefaultWorkspace();
@@ -150,7 +174,80 @@ describe("agent soft deletion and history", () => {
   });
 });
 
+describe("execution runs", () => {
+  it("separates active work from unresolved latest failures", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    const project = repository.createProject({ workspaceId: workspace.id, title: "Runs" });
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "runner", provider: "codex", model: "gpt-5.5" });
+    const activeIssue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Active", assigneeId: agent.id });
+    const failedIssue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Failed", assigneeId: agent.id });
+    const failedTask = repository.listTasks({ issueId: failedIssue.id })[0]!;
+    repository.updateTaskStatus(failedTask.id, "failed", "boom");
+
+    expect(repository.listExecutionRuns(workspace.id, "active")).toEqual([expect.objectContaining({ issue: { id: activeIssue.id, title: "Active" }, status: "queued" })]);
+    expect(repository.listExecutionRuns(workspace.id, "attention")).toEqual([expect.objectContaining({ taskId: failedTask.id, error: "boom" })]);
+
+    repository.sqlite.prepare("UPDATE project SET source_path='/tmp/agentforge-run-test', repository_mode='loaded', base_branch='main' WHERE id=?").run(project.id);
+    repository.sqlite.prepare("UPDATE issue SET git_branch='agentforge/test-retry' WHERE id=?").run(failedIssue.id);
+    const retry = repository.retryTask(failedTask.id);
+    repository.updateTaskStatus(retry.id, "completed");
+    expect(repository.listExecutionRuns(workspace.id, "attention")).toEqual([]);
+    repository.close();
+  });
+
+  it("builds a readable run summary and paginated debug events", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "runner", provider: "codex", model: "gpt-5.5" });
+    const issue = repository.createIssue({ workspaceId: workspace.id, title: "Summarize", assigneeId: agent.id });
+    const task = repository.listTasks({ issueId: issue.id })[0]!;
+    repository.insertTaskEvents(task.id, [
+      { type: "message_chunk", payload: { text: "完成摘要" } },
+      { type: "tool_call", payload: { tool_call_id: "tool-1", title: "pnpm test", input: { command: "pnpm test" } } },
+      { type: "tool_call_update", payload: { tool_call_id: "tool-1", status: "completed", output: "12 passed" } },
+      { type: "raw_provider_event", payload: { raw: true } },
+    ]);
+    repository.updateTaskStatus(task.id, "completed");
+
+    expect(repository.getExecutionRun(task.id)).toMatchObject({ resultSummary: "完成摘要", tools: [{ name: "pnpm test", status: "completed", output: "12 passed" }], eventCount: 6 });
+    const page = repository.listExecutionRunEvents(task.id, 2, 0, "raw_provider_event");
+    expect(page).toMatchObject({ total: 1, hasMore: false, items: [{ eventType: "raw_provider_event" }] });
+    expect(page.eventTypes).toContain("task_lifecycle");
+    repository.close();
+  });
+});
+
 describe("project delivery progress", () => {
+  it("maps only active project work to agents, branches and real work directories", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    const project = repository.createGitProject({ workspaceId: workspace.id, title: "Topology", sourcePath: "/tmp/agentforge-topology", repositoryMode: "loaded", baseBranch: "main" });
+    const otherProject = repository.createGitProject({ workspaceId: workspace.id, title: "Other", sourcePath: "/tmp/agentforge-other", repositoryMode: "loaded", baseBranch: "trunk" });
+    const agents = ["queued", "root", "tree", "done", "other"].map((name) => repository.createAgent({ workspaceId: workspace.id, name, provider: "codex", model: "gpt-5.5" }));
+    const queuedIssue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Queued query", executionMode: "read_only", assigneeId: agents[0]!.id });
+    const rootIssue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Root work", assigneeId: agents[1]!.id }, { branch: "agentforge/root", baseCommit: "aaa" });
+    const treeIssue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Parallel work", assigneeId: agents[2]!.id }, { branch: "agentforge/tree", baseCommit: "aaa" });
+    const doneIssue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "Finished", assigneeId: agents[3]!.id }, { branch: "agentforge/done", baseCommit: "aaa" });
+    repository.createIssue({ workspaceId: workspace.id, projectId: otherProject.id, title: "Elsewhere", assigneeId: agents[4]!.id }, { branch: "agentforge/other", baseCommit: "bbb" });
+    const rootTask = repository.listTasks({ issueId: rootIssue.id })[0]!;
+    const treeTask = repository.listTasks({ issueId: treeIssue.id })[0]!;
+    const doneTask = repository.listTasks({ issueId: doneIssue.id })[0]!;
+    repository.saveTaskSession(rootTask.id, null, project.sourcePath!);
+    repository.updateTaskStatus(rootTask.id, "running");
+    repository.saveTaskSession(treeTask.id, null, `${project.sourcePath}/.agentforge/worktrees/${treeIssue.id}`);
+    repository.updateTaskStatus(treeTask.id, "dispatched");
+    repository.updateTaskStatus(doneTask.id, "completed");
+
+    expect(repository.listProjectActiveWork(project.id)).toEqual([
+      expect.objectContaining({ taskId: rootTask.id, status: "running", agent: expect.objectContaining({ name: "root" }), issue: expect.objectContaining({ branch: "agentforge/root" }), workspace: { kind: "project_root", path: project.sourcePath } }),
+      expect.objectContaining({ taskId: treeTask.id, status: "dispatched", agent: expect.objectContaining({ name: "tree" }), issue: expect.objectContaining({ branch: "agentforge/tree" }), workspace: { kind: "worktree", path: `${project.sourcePath}/.agentforge/worktrees/${treeIssue.id}` } }),
+      expect.objectContaining({ status: "queued", agent: expect.objectContaining({ name: "queued" }), issue: expect.objectContaining({ executionMode: "read_only", branch: "main" }), workspace: { kind: "pending", path: null } }),
+    ]);
+    expect(repository.listProjectActiveWork(project.id).some((work) => work.issue.id === doneIssue.id || work.issue.id === queuedIssue.id && work.issue.branch !== "main")).toBe(false);
+    repository.close();
+  });
+
   it("syncs issue status from task lifecycle and summarizes project delivery", () => {
     const repository = new AgentForgeRepository({ path: ":memory:" });
     const workspace = repository.ensureDefaultWorkspace();

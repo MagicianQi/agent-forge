@@ -138,6 +138,27 @@ export class GitManager {
     }
   }
 
+  async prepareReadOnlyWorkspace(project: Project): Promise<string> {
+    this.assertReadyProject(project);
+    const sourcePath = project.sourcePath!;
+    const status = await this.runGit(sourcePath, ["status", "--porcelain=v1", "--untracked-files=all"]);
+    if (status.stdout.trim()) throw new ConflictError("只读查询要求项目根目录工作树干净，请先提交或清理现有改动");
+    const branch = await this.runGit(sourcePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if (branch.stdout.trim() !== project.baseBranch) await this.runGit(sourcePath, ["switch", project.baseBranch!]);
+    return realpathSync(sourcePath);
+  }
+
+  async removeUnstartedIssueBranch(project: Project, issue: Issue): Promise<void> {
+    if (!project.sourcePath || !issue.gitBranch) return;
+    if (issue.gitWorktreePath) throw new ConflictError("Issue 已有并发工作目录，不能切换为只读查询");
+    const branchHead = await this.tryGit(project.sourcePath, ["rev-parse", issue.gitBranch]);
+    if (!branchHead.ok) return;
+    if (!issue.gitBaseCommit || branchHead.stdout.trim() !== issue.gitBaseCommit) throw new ConflictError("Issue 分支已有提交，不能切换为只读查询");
+    const current = await this.tryGit(project.sourcePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    if (current.ok && current.stdout.trim() === issue.gitBranch) await this.runGit(project.sourcePath, ["switch", project.baseBranch!]);
+    await this.runGit(project.sourcePath, ["branch", "-D", issue.gitBranch]);
+  }
+
   async releaseTaskWorkspace(project: Project, issue: Issue, workDir: string): Promise<void> {
     if (!project.sourcePath || !existsSync(workDir)) return;
     const status = await this.tryGit(workDir, ["status", "--porcelain=v1", "--untracked-files=all"]);
@@ -256,11 +277,12 @@ export class GitManager {
 
   async projectGitDetail(project: Project, limit = 30, offset = 0): Promise<ProjectGitDetail> {
     const operations = this.repository.listGitOperations(project.id, limit, offset);
+    const activeWork = this.repository.listProjectActiveWork(project.id);
     const issues = [...this.repository.listIssues(project.workspaceId, { projectId: project.id }), ...this.repository.listIssues(project.workspaceId, { projectId: project.id, deleted: true })];
-    if (!project.sourcePath || !existsSync(project.sourcePath)) return { available: false, sourcePath: project.sourcePath, repositoryMode: project.repositoryMode, baseBranch: project.baseBranch, currentBranch: null, head: null, clean: false, issues: issues.map(issueGitSummary), operations: operations.items, totalOperations: operations.total, hasMore: offset + limit < operations.total };
+    if (!project.sourcePath || !existsSync(project.sourcePath)) return { available: false, sourcePath: project.sourcePath, repositoryMode: project.repositoryMode, baseBranch: project.baseBranch, currentBranch: null, head: null, clean: false, activeWork, issues: issues.map(issueGitSummary), operations: operations.items, totalOperations: operations.total, hasMore: offset + limit < operations.total };
     const branch = await this.tryGit(project.sourcePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
     const status = await this.tryGit(project.sourcePath, ["status", "--porcelain=v1", "--untracked-files=all"]);
-    return { available: true, sourcePath: project.sourcePath, repositoryMode: project.repositoryMode, baseBranch: project.baseBranch, currentBranch: branch.ok ? branch.stdout.trim() : null, head: await this.head(project.sourcePath), clean: status.ok && !status.stdout.trim(), issues: issues.map(issueGitSummary), operations: operations.items, totalOperations: operations.total, hasMore: offset + limit < operations.total };
+    return { available: true, sourcePath: project.sourcePath, repositoryMode: project.repositoryMode, baseBranch: project.baseBranch, currentBranch: branch.ok ? branch.stdout.trim() : null, head: await this.head(project.sourcePath), clean: status.ok && !status.stdout.trim(), activeWork, issues: issues.map(issueGitSummary), operations: operations.items, totalOperations: operations.total, hasMore: offset + limit < operations.total };
   }
 
   async removeManagedRepository(project: Project): Promise<boolean> {
@@ -411,6 +433,6 @@ function taskCommitMessage(issue: Issue, task: Task): string { return `agentforg
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function issueGitSummary(issue: Issue): ProjectGitDetail["issues"][number] {
   const worktreeExists = Boolean(issue.gitWorktreePath && existsSync(issue.gitWorktreePath));
-  return { id: issue.id, title: issue.title, branch: issue.gitBranch, worktreePath: worktreeExists ? issue.gitWorktreePath : null, worktreeExists, mergedCommit: issue.gitMergedCommit };
+  return { id: issue.id, title: issue.title, executionMode: issue.executionMode, branch: issue.gitBranch, worktreePath: worktreeExists ? issue.gitWorktreePath : null, worktreeExists, mergedCommit: issue.gitMergedCommit };
 }
 function isWithin(root: string, target: string): boolean { const value = relative(resolve(root), resolve(target)); return value === "" || (!value.startsWith("..") && !isAbsolute(value)); }

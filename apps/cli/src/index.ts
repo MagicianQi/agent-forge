@@ -66,17 +66,19 @@ issue.command("list").description("列出 Issue")
     repo.close();
   });
 issue.command("create").description("创建 Issue").requiredOption("--title <title>")
-  .option("--description <text>", "描述", "").option("--priority <priority>", "优先级", "medium").option("--project <id>").option("--assignee <id>")
+  .option("--description <text>", "描述", "").option("--priority <priority>", "优先级", "medium").option("--mode <mode>", "执行模式：change 或 read-only", "change").option("--project <id>").option("--assignee <id>")
   .action(async (options) => {
     const repo = repository();
-    const created = await workflow(repo).createIssue({ workspaceId: workspaceId(repo), title: options.title, description: options.description, priority: options.priority, projectId: options.project, assigneeId: options.assignee });
+    if (!["change", "read-only"].includes(options.mode)) throw new Error("--mode 只能是 change 或 read-only");
+    const created = await workflow(repo).createIssue({ workspaceId: workspaceId(repo), title: options.title, description: options.description, priority: options.priority, executionMode: options.mode === "read-only" ? "read_only" : "change", projectId: options.project, assigneeId: options.assignee });
     console.log(`已创建 Issue：${created.title} (${created.id})`); repo.close();
   });
 issue.command("update").description("更新 Issue").argument("<id>")
-  .option("--title <title>").option("--description <text>").option("--status <status>").option("--priority <priority>").option("--project <id>").option("--assignee <id>")
+  .option("--title <title>").option("--description <text>").option("--status <status>").option("--priority <priority>").option("--mode <mode>", "执行模式：change 或 read-only").option("--project <id>").option("--assignee <id>")
   .action(async (id, options) => {
     const repo = repository();
-    const updated = await workflow(repo).updateIssue(id, { title: options.title, description: options.description, status: options.status, priority: options.priority, projectId: options.project, assigneeId: options.assignee });
+    if (options.mode && !["change", "read-only"].includes(options.mode)) throw new Error("--mode 只能是 change 或 read-only");
+    const updated = await workflow(repo).updateIssue(id, { title: options.title, description: options.description, status: options.status, priority: options.priority, executionMode: options.mode ? options.mode === "read-only" ? "read_only" : "change" : undefined, projectId: options.project, assigneeId: options.assignee });
     console.log(`已更新 Issue：${updated.title} [${updated.status}]`); repo.close();
   });
 issue.command("comment").description("添加评论，@mention 会触发 Agent").argument("<id>").argument("<content>").action((id, content) => {

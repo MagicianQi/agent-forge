@@ -48,5 +48,14 @@ describe("provider adapters", () => {
     expect(codexProvider.buildCommand({ prompt: "x", workDir: "/tmp", permissionMode: "yolo" }).args).not.toContain("--sandbox");
     expect(codexProvider.buildCommand({ prompt: "x", workDir: "/tmp", sessionId: "s1", permissionMode: "yolo" }).args).toContain("--dangerously-bypass-approvals-and-sandbox");
     expect(claudeProvider.buildCommand({ prompt: "x", workDir: "/tmp", permissionMode: "bypassPermissions" }).args).toEqual(expect.arrayContaining(["--permission-mode", "bypassPermissions"]));
+    const readOnlyCodex = codexProvider.buildCommand({ prompt: "x", workDir: "/tmp", permissionMode: "yolo", readOnly: true });
+    expect(readOnlyCodex.args).toEqual(expect.arrayContaining(["--sandbox", "read-only"]));
+    expect(readOnlyCodex.args).not.toContain("--dangerously-bypass-approvals-and-sandbox");
+    const resumedReadOnlyCodex = codexProvider.buildCommand({ prompt: "x", workDir: "/tmp", sessionId: "s1", permissionMode: "yolo", readOnly: true });
+    expect(resumedReadOnlyCodex.args).toEqual(expect.arrayContaining(["-c", 'sandbox_mode="read-only"']));
+    expect(resumedReadOnlyCodex.args).not.toContain("--sandbox");
+    const readOnlyClaude = claudeProvider.buildCommand({ prompt: "x", workDir: "/tmp", permissionMode: "bypassPermissions", readOnly: true });
+    expect(readOnlyClaude.args).toEqual(expect.arrayContaining(["--permission-mode", "plan"]));
+    expect(readOnlyClaude.args).not.toContain("bypassPermissions");
   });
 });
