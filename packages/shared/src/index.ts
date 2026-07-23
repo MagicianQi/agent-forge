@@ -7,6 +7,7 @@ export const TASK_STATUSES = ["queued", "dispatched", "running", "completed", "f
 export const PROJECT_STATUSES = ["planned", "in_progress", "paused", "completed", "cancelled"] as const;
 export const PROVIDERS = ["claude", "codex"] as const;
 export const ACCEPTANCE_CRITERION_TYPES = ["functional", "automated", "browser", "manual"] as const;
+export const ISSUE_EXECUTION_MODES = ["change", "read_only"] as const;
 export const MAX_AGENT_CONTEXT_WINDOW = 1_000_000;
 
 export type IssueStatus = (typeof ISSUE_STATUSES)[number];
@@ -17,6 +18,7 @@ export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 export type AgentProvider = (typeof PROVIDERS)[number];
 export type ActorType = "member" | "agent" | "system";
 export type AcceptanceCriterionType = (typeof ACCEPTANCE_CRITERION_TYPES)[number];
+export type IssueExecutionMode = (typeof ISSUE_EXECUTION_MODES)[number];
 
 export interface AcceptanceCriterion {
   text: string;
@@ -94,10 +96,22 @@ export interface ProjectGitDetail {
   currentBranch: string | null;
   head: string | null;
   clean: boolean;
-  issues: Array<{ id: string; title: string; branch: string | null; worktreePath: string | null; worktreeExists: boolean; mergedCommit: string | null }>;
+  activeWork: ProjectActiveWork[];
+  issues: Array<{ id: string; title: string; executionMode: IssueExecutionMode; branch: string | null; worktreePath: string | null; worktreeExists: boolean; mergedCommit: string | null }>;
   operations: GitOperation[];
   totalOperations: number;
   hasMore: boolean;
+}
+
+export interface ProjectActiveWork {
+  taskId: string;
+  status: "queued" | "dispatched" | "running";
+  createdAt: string;
+  dispatchedAt: string | null;
+  startedAt: string | null;
+  agent: { id: string; name: string; provider: AgentProvider; model: string; status: AgentStatus };
+  issue: { id: string; title: string; executionMode: IssueExecutionMode; branch: string | null };
+  workspace: { kind: "project_root" | "worktree" | "pending"; path: string | null };
 }
 
 export interface PermanentDeleteResult {
@@ -121,8 +135,159 @@ export interface Agent {
   runtimeConfig: Record<string, unknown>;
   createdAt: string;
   deletedAt: string | null;
+  isPrimary?: boolean;
   quota?: { planType: string; quotaUsed: number; quotaLimit: number | null };
   activeTaskCount?: number;
+}
+
+export type ChatRoomKind = "lobby" | "project";
+export type ChatMessageAuthorType = "user" | "agent" | "system";
+export type ChatMessageStatus = "queued" | "running" | "completed" | "failed" | "awaiting_selection";
+export type ChatMentionStatus = "queued" | "running" | "completed" | "failed" | "skipped";
+
+export interface ChatRoom {
+  id: string;
+  workspaceId: string;
+  projectId: string | null;
+  kind: ChatRoomKind;
+  title: string;
+  archivedAt: string | null;
+  createdAt: string;
+  participantCount: number;
+  lastMessageAt: string | null;
+  project?: { id: string; title: string; sourcePath: string | null; baseBranch: string | null } | null;
+}
+
+export interface ChatParticipant {
+  roomId: string;
+  agentId: string;
+  joinedAt: string;
+  removedAt: string | null;
+  agent: Agent;
+}
+
+export interface ChatMentionDelivery {
+  id: string;
+  messageId: string;
+  agentId: string;
+  position: number;
+  status: ChatMentionStatus;
+  responseMessageId: string | null;
+  error: string | null;
+  hopCount: number;
+  createdAt: string;
+  updatedAt: string;
+  agent: { id: string; name: string; provider: AgentProvider; status: AgentStatus };
+}
+
+export interface ChatToolCall {
+  id: string;
+  messageId: string;
+  name: MainAgentToolName | "mention_agent" | "search_chat_history";
+  arguments: Record<string, unknown>;
+  result: unknown;
+  status: "awaiting_confirmation" | "running" | "completed" | "failed" | "cancelled";
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ChatMessageContext {
+  projectId: string | null;
+  issueId: string | null;
+  taskId: string | null;
+}
+
+export interface ChatRoutePreview {
+  mode: "auto" | "agents";
+  agents: Array<{ id: string; name: string; provider: AgentProvider; status: AgentStatus }>;
+  reason: "explicit" | "reply" | "task" | "issue" | "thread" | "only_member" | "affinity" | "availability" | "unavailable";
+}
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  sequence: number;
+  authorType: ChatMessageAuthorType;
+  authorAgentId: string | null;
+  authorName: string;
+  content: string;
+  status: ChatMessageStatus;
+  replyToId: string | null;
+  rootMessageId: string;
+  issueId: string | null;
+  taskId: string | null;
+  context: ChatMessageContext;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  mentions: ChatMentionDelivery[];
+  tools: ChatToolCall[];
+}
+
+export interface ChatTurn {
+  message: ChatMessage;
+  candidateAgents: Array<{ id: string; name: string }> | null;
+  route: ChatRoutePreview;
+}
+
+export type MainAgentToolName =
+  | "list_projects"
+  | "list_issues"
+  | "list_agents"
+  | "inspect_issue"
+  | "create_project"
+  | "load_project"
+  | "create_issue"
+  | "update_issue"
+  | "assign_issue"
+  | "message_agent"
+  | "split_issue"
+  | "accept_issue"
+  | "reject_issue";
+
+export interface MainAgentToolCall {
+  id: string;
+  messageId: string;
+  name: MainAgentToolName;
+  arguments: Record<string, unknown>;
+  result: unknown;
+  status: "running" | "completed" | "failed";
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface MainAgentMessage {
+  id: string;
+  workspaceId: string;
+  agentId: string;
+  role: "user" | "assistant";
+  content: string;
+  status: "pending" | "completed" | "failed";
+  sessionId: string | null;
+  error: string | null;
+  issueId: string | null;
+  taskId: string | null;
+  deliveryState: "queued" | "delivered" | "responded" | null;
+  agent: { id: string; name: string; isPrimary: boolean };
+  issue: { id: string; title: string } | null;
+  createdAt: string;
+  tools: MainAgentToolCall[];
+}
+
+export interface MainAgentWorkspace {
+  agent: Agent | null;
+  participants: Agent[];
+  messages: MainAgentMessage[];
+}
+
+export interface MainAgentTurn {
+  user: MainAgentMessage;
+  assistant: MainAgentMessage;
+}
+
+export interface AgentConversationTurn extends MainAgentTurn {
+  task: Task;
+  deliveryState: "queued" | "delivered";
 }
 
 export interface AgentHistoryStats {
@@ -225,6 +390,7 @@ export interface Issue {
   position: number;
   dueDate: string | null;
   acceptanceCriteria: AcceptanceCriterion[];
+  executionMode: IssueExecutionMode;
   gitBranch: string | null;
   gitWorktreePath: string | null;
   gitBaseCommit: string | null;
@@ -318,6 +484,53 @@ export interface TaskGitCommit {
   authoredAt: string | null;
   systemGenerated: boolean;
   createdAt: string;
+}
+
+export interface ExecutionRunSummary {
+  taskId: string;
+  status: TaskStatus;
+  priority: number;
+  sessionId: string | null;
+  workDir: string | null;
+  branch: string | null;
+  createdAt: string;
+  dispatchedAt: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  error: string | null;
+  deletedAt: string | null;
+  deletedByType: "project" | "issue" | "task" | null;
+  issue: { id: string; title: string };
+  project: { id: string; title: string } | null;
+  agent: { id: string; name: string; provider: AgentProvider; model: string };
+}
+
+export interface ExecutionRunTool {
+  id: string;
+  name: string;
+  summary: string | null;
+  status: "started" | "completed" | "failed";
+  input: unknown;
+  output: unknown;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExecutionRunDetail extends ExecutionRunSummary {
+  resultSummary: string | null;
+  tools: ExecutionRunTool[];
+  delivery: DeliveryEvidence | null;
+  gitCommits: TaskGitCommit[];
+  eventCount: number;
+}
+
+export interface ExecutionRunEventsPage {
+  items: TaskEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+  eventTypes: string[];
 }
 
 export interface Activity {
@@ -419,6 +632,11 @@ export const AgentSessionEventsQuerySchema = Type.Object({
   offset: Type.Optional(Type.Integer({ minimum: 0, default: 0 })),
   eventType: Type.Optional(Type.String({ minLength: 1 })),
 });
+export const ExecutionRunsQuerySchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  scope: Type.Union([Type.Literal("active"), Type.Literal("attention")]),
+});
+export const ExecutionRunEventsQuerySchema = AgentSessionEventsQuerySchema;
 const AcceptanceCriterionSchema = Type.Object({
   text: Type.String({ minLength: 1, maxLength: 1000 }),
   type: Type.Union(ACCEPTANCE_CRITERION_TYPES.map((value) => Type.Literal(value))),
@@ -435,6 +653,8 @@ export const IssueCreateSchema = Type.Object({
   assigneeId: Type.Optional(NullableString),
   dueDate: Type.Optional(NullableString),
   acceptanceCriteria: Type.Optional(Type.Array(AcceptanceCriterionInputSchema)),
+  executionMode: Type.Optional(Type.Union(ISSUE_EXECUTION_MODES.map((value) => Type.Literal(value)))),
+  parentIssueId: Type.Optional(NullableString),
 });
 export type IssueCreateInput = Static<typeof IssueCreateSchema>;
 
@@ -447,6 +667,7 @@ export const IssueUpdateSchema = Type.Partial(Type.Object({
   assigneeId: NullableString,
   dueDate: NullableString,
   acceptanceCriteria: Type.Array(AcceptanceCriterionInputSchema),
+  executionMode: Type.Union(ISSUE_EXECUTION_MODES.map((value) => Type.Literal(value))),
   position: Type.Number(),
 }));
 export type IssueUpdateInput = Static<typeof IssueUpdateSchema>;
@@ -461,10 +682,65 @@ export const AgentCreateSchema = Type.Object({
   provider: Type.Union(PROVIDERS.map((value) => Type.Literal(value))),
   model: Type.String({ minLength: 1 }),
   instructions: Type.Optional(Type.String()), taskAffinity: Type.Optional(Type.String()),
+  isPrimary: Type.Optional(Type.Boolean()),
 });
 export const AgentUpdateSchema = Type.Partial(Type.Omit(AgentCreateSchema, ["workspaceId"]));
 export type AgentCreateInput = Static<typeof AgentCreateSchema>;
 export type AgentUpdateInput = Static<typeof AgentUpdateSchema>;
+
+export const MainAgentMessageSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  content: Type.String({ minLength: 1, maxLength: 20000 }),
+});
+
+export const ChatRoomsQuerySchema = Type.Object({
+  workspaceId: Type.Optional(Type.String({ minLength: 1 })),
+});
+export const ChatRoomParamsSchema = Type.Object({ id: Type.String({ minLength: 1 }) });
+export const ChatMessageParamsSchema = Type.Object({ id: Type.String({ minLength: 1 }) });
+export const ChatMessagesQuerySchema = Type.Object({
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, default: 50 })),
+  before: Type.Optional(Type.Integer({ minimum: 1 })),
+});
+export const ChatHistoryQuerySchema = Type.Object({
+  search: Type.String({ minLength: 1, maxLength: 200 }),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100, default: 30 })),
+});
+const ChatRoutingSchema = Type.Object({
+  mode: Type.Union([Type.Literal("auto"), Type.Literal("agents")]),
+  agentIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 3 })),
+});
+const ChatContextSchema = Type.Object({
+  projectId: Type.Optional(NullableString),
+  issueId: Type.Optional(NullableString),
+  taskId: Type.Optional(NullableString),
+});
+export const ChatMessageCreateSchema = Type.Object({
+  content: Type.String({ minLength: 1, maxLength: 20000 }),
+  mentionAgentIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 3 })),
+  routing: Type.Optional(ChatRoutingSchema),
+  context: Type.Optional(ChatContextSchema),
+  replyToId: Type.Optional(NullableString),
+  issueId: Type.Optional(NullableString),
+});
+export const ChatRoutePreviewSchema = Type.Object({
+  content: Type.Optional(Type.String({ maxLength: 20000 })),
+  replyToId: Type.Optional(NullableString),
+  issueId: Type.Optional(NullableString),
+  taskId: Type.Optional(NullableString),
+});
+export const ChatToolParamsSchema = Type.Object({ id: Type.String({ minLength: 1 }) });
+export const ChatParticipantCreateSchema = Type.Object({ agentId: Type.String({ minLength: 1 }) });
+export const ChatParticipantParamsSchema = Type.Object({
+  id: Type.String({ minLength: 1 }),
+  agentId: Type.String({ minLength: 1 }),
+});
+
+export const AgentConversationMessageSchema = Type.Object({
+  workspaceId: Type.String({ minLength: 1 }),
+  issueId: Type.String({ minLength: 1 }),
+  content: Type.String({ minLength: 1, maxLength: 20000 }),
+});
 
 export const ProjectCreateSchema = Type.Object({
   workspaceId: Type.String(),

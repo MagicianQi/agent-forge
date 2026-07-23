@@ -22,6 +22,7 @@ export class AgentForgeWorkflow {
     }
     const project = this.repository.getProject(input.projectId);
     if (!project.gitReady) throw new ConflictError("项目尚未完成 Git 设置");
+    if ((input.executionMode ?? "change") === "read_only") return this.repository.createIssue(input);
     const id = crypto.randomUUID();
     const prepared = await this.git.prepareIssue(project, id, input.title);
     try { return this.repository.createIssue(input, { id, ...prepared }); }
@@ -33,11 +34,25 @@ export class AgentForgeWorkflow {
     if (input.assigneeId && !(input.projectId ?? current.projectId)) throw new ConflictError("无项目 Issue 不能分配 Agent；请先选择 Git 项目");
     if (input.projectId && input.projectId !== current.projectId) {
       const project = this.repository.getProject(input.projectId);
+      if ((input.executionMode ?? current.executionMode) === "read_only") return this.repository.updateIssue(id, input);
       const prepared = await this.git.prepareIssue(project, current.id, input.title ?? current.title);
       try {
         const updated = this.repository.updateIssue(id, input);
         return this.repository.setIssueGit(updated.id, prepared);
       } catch (error) { await this.git.rollbackPreparedIssue(project, prepared); throw error; }
+    }
+    if (input.executionMode && input.executionMode !== current.executionMode && current.projectId) {
+      const project = this.repository.getProject(current.projectId);
+      if (input.executionMode === "change") {
+        const prepared = await this.git.prepareIssue(project, current.id, input.title ?? current.title);
+        try {
+          const updated = this.repository.updateIssue(id, input);
+          return this.repository.setIssueGit(updated.id, prepared);
+        } catch (error) { await this.git.rollbackPreparedIssue(project, prepared); throw error; }
+      }
+      await this.git.removeUnstartedIssueBranch(project, current);
+      const updated = this.repository.updateIssue(id, input);
+      return this.repository.clearIssueGit(updated.id);
     }
     return this.repository.updateIssue(id, input);
   }
@@ -48,6 +63,7 @@ export class AgentForgeWorkflow {
     const project = this.repository.getProject(issue.projectId);
     if (this.repository.hasActiveProjectTask(project.id)) throw new ConflictError("项目仍有排队或执行中的 Task，请等待完成后再验收合并");
     const prepared = this.repository.prepareIssueAcceptance(id, results, criteria, note);
+    if (issue.executionMode === "read_only") return this.repository.acceptIssue(id, note, criteria, null, results, prepared);
     const merged = await this.git.mergeIssue(project, issue);
     let result;
     try {
@@ -76,7 +92,7 @@ export class AgentForgeWorkflow {
   async restoreIssue(id: string) {
     const issue = this.repository.getIssue(id);
     if (issue.deletedByType === "project") throw new ConflictError("请从已删除项目恢复该 Issue");
-    if (issue.projectId && !issue.gitMergedCommit) await this.git.assertIssueBranch(this.repository.getProject(issue.projectId), issue);
+    if (issue.executionMode === "change" && issue.projectId && !issue.gitMergedCommit) await this.git.assertIssueBranch(this.repository.getProject(issue.projectId), issue);
     return this.repository.restoreIssue(id);
   }
 

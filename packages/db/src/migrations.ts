@@ -108,4 +108,175 @@ CREATE INDEX IF NOT EXISTS idx_agent_workspace ON agent(workspace_id); CREATE IN
     name: "011_acceptance_evidence_snapshot",
     sql: "ALTER TABLE issue_review ADD COLUMN evidence_json TEXT;",
   },
+  {
+    version: 12,
+    name: "012_issue_execution_mode",
+    sql: `ALTER TABLE issue ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'change' CHECK (execution_mode IN ('change','read_only'));
+    CREATE INDEX idx_issue_execution_mode ON issue(execution_mode, deleted_at, updated_at DESC);`,
+  },
+  {
+    version: 13,
+    name: "013_primary_agent_conversations",
+    sql: `ALTER TABLE agent ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0,1));
+    CREATE UNIQUE INDEX idx_agent_workspace_primary ON agent(workspace_id) WHERE is_primary=1 AND deleted_at IS NULL;
+    CREATE TABLE main_agent_message (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspace(id),
+      agent_id TEXT NOT NULL REFERENCES agent(id),
+      role TEXT NOT NULL CHECK (role IN ('user','assistant')),
+      content TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('pending','completed','failed')),
+      session_id TEXT,
+      error TEXT,
+      created_at DATETIME NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE main_agent_tool_call (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL REFERENCES main_agent_message(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      arguments_json TEXT NOT NULL DEFAULT '{}',
+      result_json TEXT,
+      status TEXT NOT NULL CHECK (status IN ('running','completed','failed')),
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      completed_at DATETIME
+    );
+    CREATE INDEX idx_main_agent_message_workspace_created ON main_agent_message(workspace_id, created_at);
+    CREATE INDEX idx_main_agent_tool_message_created ON main_agent_tool_call(message_id, created_at);`,
+  },
+  {
+    version: 14,
+    name: "014_agent_conversation_guidance",
+    sql: `ALTER TABLE main_agent_message ADD COLUMN issue_id TEXT REFERENCES issue(id) ON DELETE SET NULL;
+    ALTER TABLE main_agent_message ADD COLUMN task_id TEXT REFERENCES task(id) ON DELETE SET NULL;
+    ALTER TABLE main_agent_message ADD COLUMN delivery_state TEXT CHECK (delivery_state IN ('queued','delivered','responded'));
+    CREATE INDEX idx_agent_conversation_task_delivery ON main_agent_message(task_id, delivery_state, created_at);
+    CREATE INDEX idx_agent_conversation_workspace_created ON main_agent_message(workspace_id, created_at);`,
+  },
+  {
+    version: 15,
+    name: "015_persistent_multi_agent_chat",
+    sql: `CREATE TABLE chat_room (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+      project_id TEXT REFERENCES project(id) ON DELETE SET NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('lobby','project')),
+      title TEXT NOT NULL,
+      archived_at DATETIME,
+      created_at DATETIME NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX idx_chat_room_lobby ON chat_room(workspace_id) WHERE kind='lobby';
+    CREATE UNIQUE INDEX idx_chat_room_project ON chat_room(project_id) WHERE project_id IS NOT NULL;
+    CREATE INDEX idx_chat_room_workspace ON chat_room(workspace_id, archived_at, created_at);
+
+    CREATE TABLE chat_participant (
+      room_id TEXT NOT NULL REFERENCES chat_room(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL REFERENCES agent(id) ON DELETE CASCADE,
+      joined_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      removed_at DATETIME,
+      PRIMARY KEY (room_id, agent_id)
+    );
+    CREATE INDEX idx_chat_participant_agent ON chat_participant(agent_id, removed_at);
+
+    CREATE TABLE chat_message (
+      id TEXT PRIMARY KEY,
+      room_id TEXT NOT NULL REFERENCES chat_room(id) ON DELETE CASCADE,
+      sequence INTEGER NOT NULL,
+      author_type TEXT NOT NULL CHECK (author_type IN ('user','agent','system')),
+      author_agent_id TEXT REFERENCES agent(id) ON DELETE SET NULL,
+      content TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','awaiting_selection')),
+      reply_to_id TEXT REFERENCES chat_message(id) ON DELETE SET NULL,
+      root_message_id TEXT NOT NULL,
+      issue_id TEXT REFERENCES issue(id) ON DELETE SET NULL,
+      task_id TEXT REFERENCES task(id) ON DELETE SET NULL,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(room_id, sequence)
+    );
+    CREATE INDEX idx_chat_message_room_sequence ON chat_message(room_id, sequence DESC);
+    CREATE INDEX idx_chat_message_root_sequence ON chat_message(root_message_id, sequence);
+    CREATE INDEX idx_chat_message_issue ON chat_message(issue_id, sequence);
+
+    CREATE TABLE chat_mention (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL REFERENCES chat_message(id) ON DELETE CASCADE,
+      agent_id TEXT REFERENCES agent(id) ON DELETE SET NULL,
+      position INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','skipped')),
+      response_message_id TEXT REFERENCES chat_message(id) ON DELETE SET NULL,
+      error TEXT,
+      hop_count INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(message_id, position)
+    );
+    CREATE INDEX idx_chat_mention_queue ON chat_mention(status, created_at, position);
+
+    CREATE TABLE chat_tool_call (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL REFERENCES chat_message(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      arguments_json TEXT NOT NULL DEFAULT '{}',
+      result_json TEXT,
+      status TEXT NOT NULL CHECK (status IN ('running','completed','failed')),
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      completed_at DATETIME
+    );
+    CREATE INDEX idx_chat_tool_message_created ON chat_tool_call(message_id, created_at);
+
+    CREATE TABLE chat_agent_state (
+      room_id TEXT NOT NULL REFERENCES chat_room(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL REFERENCES agent(id) ON DELETE CASCADE,
+      provider_session_id TEXT,
+      last_seen_sequence INTEGER NOT NULL DEFAULT 0,
+      memory_summary TEXT,
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (room_id, agent_id)
+    );
+
+    INSERT INTO chat_room (id,workspace_id,kind,title,created_at)
+      SELECT 'lobby-' || id,id,'lobby','工作区大厅',created_at FROM workspace;
+    INSERT INTO chat_participant (room_id,agent_id,joined_at)
+      SELECT 'lobby-' || workspace_id,id,created_at FROM agent WHERE deleted_at IS NULL;
+    INSERT INTO chat_message
+      (id,room_id,sequence,author_type,author_agent_id,content,status,root_message_id,issue_id,task_id,metadata_json,created_at,updated_at)
+      SELECT 'legacy-' || id,
+        'lobby-' || workspace_id,
+        ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY created_at,rowid),
+        CASE role WHEN 'user' THEN 'user' ELSE 'agent' END,
+        CASE role WHEN 'assistant' THEN agent_id ELSE NULL END,
+        content,
+        CASE status WHEN 'pending' THEN 'running' ELSE status END,
+        'legacy-' || id,
+        issue_id,
+        task_id,
+        json_object('legacyMainAgentMessageId',id,'sessionId',session_id,'error',error,'deliveryState',delivery_state),
+        created_at,
+        created_at
+      FROM main_agent_message;
+    INSERT INTO chat_tool_call (id,message_id,name,arguments_json,result_json,status,created_at,completed_at)
+      SELECT 'legacy-' || id,'legacy-' || message_id,name,arguments_json,result_json,status,created_at,completed_at
+      FROM main_agent_tool_call;
+    UPDATE agent SET is_primary=0;`,
+  },
+  {
+    version: 16,
+    name: "016_chat_tool_confirmation",
+    sql: `ALTER TABLE chat_tool_call RENAME TO chat_tool_call_legacy;
+    CREATE TABLE chat_tool_call (
+      id TEXT PRIMARY KEY,
+      message_id TEXT NOT NULL REFERENCES chat_message(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      arguments_json TEXT NOT NULL DEFAULT '{}',
+      result_json TEXT,
+      status TEXT NOT NULL CHECK (status IN ('awaiting_confirmation','running','completed','failed','cancelled')),
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      completed_at DATETIME
+    );
+    INSERT INTO chat_tool_call (id,message_id,name,arguments_json,result_json,status,created_at,completed_at)
+      SELECT id,message_id,name,arguments_json,result_json,status,created_at,completed_at FROM chat_tool_call_legacy;
+    DROP TABLE chat_tool_call_legacy;
+    CREATE INDEX idx_chat_tool_message_created ON chat_tool_call(message_id, created_at);`,
+  },
 ] as const;
