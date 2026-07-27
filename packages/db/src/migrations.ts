@@ -279,4 +279,77 @@ CREATE INDEX IF NOT EXISTS idx_agent_workspace ON agent(workspace_id); CREATE IN
     DROP TABLE chat_tool_call_legacy;
     CREATE INDEX idx_chat_tool_message_created ON chat_tool_call(message_id, created_at);`,
   },
+  {
+    version: 17,
+    name: "017_chat_session_mode_project_context",
+    sql: `ALTER TABLE chat_room ADD COLUMN mode TEXT NOT NULL DEFAULT('conversation') CHECK (mode IN ('conversation','discussion','planning','execution','monitoring','review'));
+    ALTER TABLE chat_room ADD COLUMN mode_state TEXT NOT NULL DEFAULT('{}');
+    ALTER TABLE chat_message ADD COLUMN mode TEXT;
+    CREATE TABLE project_context (
+      project_id TEXT PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+      compressed_summary TEXT NOT NULL DEFAULT '',
+      message_count INTEGER NOT NULL DEFAULT 0,
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
+    );`,
+  },
+  {
+    version: 18,
+    name: "018_primary_agent_orchestration",
+    sql: `CREATE TABLE primary_agent_config (
+      agent_id TEXT PRIMARY KEY REFERENCES agent(id) ON DELETE CASCADE,
+      system_context TEXT NOT NULL DEFAULT '',
+      skills_json TEXT NOT NULL DEFAULT '[]',
+      tools_json TEXT NOT NULL DEFAULT '{}',
+      discussion_json TEXT NOT NULL DEFAULT '{}',
+      planning_json TEXT NOT NULL DEFAULT '{}',
+      review_json TEXT NOT NULL DEFAULT '{}',
+      monitoring_json TEXT NOT NULL DEFAULT '{}',
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE orchestration_run (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
+      primary_agent_id TEXT NOT NULL REFERENCES agent(id),
+      source_message_id TEXT REFERENCES main_agent_message(id) ON DELETE SET NULL,
+      status TEXT NOT NULL CHECK (status IN ('planning','queued','running','paused','blocked','completed','failed','cancelled')),
+      phase TEXT NOT NULL CHECK (phase IN ('discussion','planning','execution','review','completed')),
+      summary TEXT,
+      error TEXT,
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      completed_at DATETIME
+    );
+    CREATE TABLE orchestration_node (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL REFERENCES orchestration_run(id) ON DELETE CASCADE,
+      issue_id TEXT REFERENCES issue(id) ON DELETE SET NULL,
+      task_id TEXT REFERENCES task(id) ON DELETE SET NULL,
+      title TEXT NOT NULL,
+      description TEXT,
+      type TEXT NOT NULL CHECK (type IN ('plan','task','review','milestone')),
+      status TEXT NOT NULL CHECK (status IN ('discussing','planned','blocked','ready','running','review','completed','failed','cancelled')),
+      priority INTEGER NOT NULL DEFAULT 0,
+      agent_id TEXT REFERENCES agent(id) ON DELETE SET NULL,
+      review_status TEXT NOT NULL CHECK (review_status IN ('pending','passed','failed','skipped')) DEFAULT 'pending',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      parallel INTEGER NOT NULL DEFAULT 0 CHECK (parallel IN (0,1)),
+      error TEXT,
+      result TEXT,
+      created_at DATETIME NOT NULL DEFAULT (datetime('now')),
+      updated_at DATETIME NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE orchestration_edge (
+      run_id TEXT NOT NULL REFERENCES orchestration_run(id) ON DELETE CASCADE,
+      from_node_id TEXT NOT NULL REFERENCES orchestration_node(id) ON DELETE CASCADE,
+      to_node_id TEXT NOT NULL REFERENCES orchestration_node(id) ON DELETE CASCADE,
+      PRIMARY KEY (run_id, from_node_id, to_node_id),
+      CHECK (from_node_id != to_node_id)
+    );
+    CREATE INDEX idx_orchestration_run_workspace_status ON orchestration_run(workspace_id, status, updated_at DESC);
+    CREATE INDEX idx_orchestration_node_run_status ON orchestration_node(run_id, status, priority DESC);
+    CREATE INDEX idx_orchestration_node_task ON orchestration_node(task_id);
+    INSERT INTO primary_agent_config (agent_id, system_context, skills_json, tools_json, discussion_json, planning_json, review_json, monitoring_json)
+      SELECT id, '', '[]', '{}', '{"requiredQuestions":[],"cutoff":"用户目标、范围和验收标准明确后进入执行","autoProceed":true}', '{"defaultConcurrency":"serial","requiredFields":["title","description","priority","agentId"]}', '{"nodeReview":"always","finalReview":true,"maxRetries":1}', '{"timeoutMinutes":60,"escalateAfterFailures":2,"pauseOnBlocked":true}' FROM agent WHERE is_primary=1;`,
+  },
 ] as const;

@@ -32,15 +32,75 @@ describe("legacy SQLite upgrade", () => {
   });
 });
 
+describe("primary Agent orchestration", () => {
+  it("switches the primary Agent atomically and persists structured configuration", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    const first = repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const second = repository.createAgent({ workspaceId: workspace.id, name: "reviewer", provider: "codex", model: "test" });
+    expect(repository.setPrimaryAgent(workspace.id, second.id).id).toBe(second.id);
+    expect(repository.getPrimaryAgent(workspace.id)?.id).toBe(second.id);
+    expect(repository.getAgent(first.id).isPrimary).toBe(false);
+    const config = repository.savePrimaryAgentConfig(workspace.id, { systemContext: "严格审查", skills: ["e2e-testing"], tools: { accept_issue: "confirm" }, discussion: { requiredQuestions: ["验收标准"], cutoff: "目标明确", autoProceed: false }, planning: { defaultConcurrency: "serial", requiredFields: ["title"] }, review: { nodeReview: "always", finalReview: true, maxRetries: 2 }, monitoring: { timeoutMinutes: 30, escalateAfterFailures: 1, pauseOnBlocked: true } });
+    expect(config).toMatchObject({ agentId: second.id, systemContext: "严格审查", skills: ["e2e-testing"], review: { maxRetries: 2 } });
+  });
+
+  it("keeps DAG dependencies ordered and dispatches only ready nodes", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    const primary = repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const worker = repository.createAgent({ workspaceId: workspace.id, name: "worker", provider: "codex", model: "test" });
+    const project = repository.createProject({ workspaceId: workspace.id, title: "DAG" });
+    const issue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "执行节点" });
+    const run = repository.createOrchestrationRun(workspace.id);
+    const first = repository.createOrchestrationNode({ runId: run.id, title: "先分析", issueId: issue.id, agentId: worker.id, priority: 2 });
+    const second = repository.createOrchestrationNode({ runId: run.id, title: "再实现", issueId: issue.id, agentId: worker.id, dependencies: [first.id] });
+    expect(second.status).toBe("planned");
+    expect(repository.dispatchReadyOrchestrationNodes(workspace.id)).toHaveLength(1);
+    expect(repository.getOrchestrationNode(second.id).status).toBe("planned");
+    repository.updateOrchestrationNode(first.id, { status: "completed", reviewStatus: "passed" });
+    expect(repository.dispatchReadyOrchestrationNodes(workspace.id)).toHaveLength(1);
+    expect(repository.getOrchestrationNode(second.id).status).toBe("running");
+    expect(repository.getOrchestrationRun(run.id).primaryAgentId).toBe(primary.id);
+  });
+
+  it("supports discussion controls and removes completed runs from the active workspace state", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const run = repository.createOrchestrationRun(workspace.id);
+    expect(repository.getOrchestrationWorkspace(workspace.id).activeRun?.id).toBe(run.id);
+    expect(repository.controlOrchestrationRun(run.id, "pause").status).toBe("paused");
+    expect(repository.controlOrchestrationRun(run.id, "advance")).toMatchObject({ status: "running", phase: "planning" });
+    repository.updateOrchestrationRun(run.id, { status: "completed", phase: "completed", summary: "已完成" });
+    expect(repository.getOrchestrationWorkspace(workspace.id).activeRun).toBeNull();
+  });
+
+  it("lets the primary Agent review and retry a failed orchestration node", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const worker = repository.createAgent({ workspaceId: workspace.id, name: "worker", provider: "codex", model: "test" });
+    const project = repository.createProject({ workspaceId: workspace.id, title: "Review" });
+    const issue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "需要审查" });
+    const run = repository.createOrchestrationRun(workspace.id);
+    const node = repository.createOrchestrationNode({ runId: run.id, title: "执行并审查", issueId: issue.id, agentId: worker.id });
+    repository.updateOrchestrationNode(node.id, { status: "failed", error: "测试失败" });
+    expect(repository.retryOrchestrationNode(node.id, "修正后重试")).toMatchObject({ status: "ready", retryCount: 1, reviewStatus: "pending", taskId: null });
+    expect(repository.updateOrchestrationNode(node.id, { status: "completed", reviewStatus: "passed", result: "验收通过" })).toMatchObject({ status: "completed", reviewStatus: "passed", result: "验收通过" });
+    repository.close();
+  });
+});
+
 describe("agent soft deletion and history", () => {
   it("persists a shared lobby while keeping Agent sessions isolated", () => {
     const repository = new AgentForgeRepository({ path: ":memory:" });
     const workspace = repository.ensureDefaultWorkspace();
     const first = repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "gpt-5.5", isPrimary: true });
-    const second = repository.createAgent({ workspaceId: workspace.id, name: "lead-2", provider: "claude", model: "vendor", isPrimary: true });
-    expect(first.isPrimary).toBe(false);
+    const second = repository.createAgent({ workspaceId: workspace.id, name: "lead-2", provider: "claude", model: "vendor" });
+    expect(first.isPrimary).toBe(true);
     expect(second.isPrimary).toBe(false);
-    expect(repository.getPrimaryAgent(workspace.id)).toBeNull();
+    expect(repository.getPrimaryAgent(workspace.id)?.id).toBe(first.id);
     const lobby = repository.ensureChatLobby(workspace.id);
     expect(repository.listChatParticipants(lobby.id).map((item) => item.agentId)).toEqual(expect.arrayContaining([first.id, second.id]));
     const user = repository.createChatMessage({ roomId: lobby.id, authorType: "user", content: "列出项目" });

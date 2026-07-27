@@ -9,6 +9,9 @@ export const PROVIDERS = ["claude", "codex"] as const;
 export const ACCEPTANCE_CRITERION_TYPES = ["functional", "automated", "browser", "manual"] as const;
 export const ISSUE_EXECUTION_MODES = ["change", "read_only"] as const;
 export const MAX_AGENT_CONTEXT_WINDOW = 1_000_000;
+export const ORCHESTRATION_RUN_STATUSES = ["planning", "queued", "running", "paused", "blocked", "completed", "failed", "cancelled"] as const;
+export const ORCHESTRATION_NODE_STATUSES = ["discussing", "planned", "blocked", "ready", "running", "review", "completed", "failed", "cancelled"] as const;
+export const ORCHESTRATION_NODE_TYPES = ["plan", "task", "review", "milestone"] as const;
 
 export type IssueStatus = (typeof ISSUE_STATUSES)[number];
 export type IssuePriority = (typeof ISSUE_PRIORITIES)[number];
@@ -19,6 +22,67 @@ export type AgentProvider = (typeof PROVIDERS)[number];
 export type ActorType = "member" | "agent" | "system";
 export type AcceptanceCriterionType = (typeof ACCEPTANCE_CRITERION_TYPES)[number];
 export type IssueExecutionMode = (typeof ISSUE_EXECUTION_MODES)[number];
+export type OrchestrationRunStatus = (typeof ORCHESTRATION_RUN_STATUSES)[number];
+export type OrchestrationNodeStatus = (typeof ORCHESTRATION_NODE_STATUSES)[number];
+export type OrchestrationNodeType = (typeof ORCHESTRATION_NODE_TYPES)[number];
+
+export type OrchestrationToolPermission = "allow" | "confirm" | "deny";
+
+export interface PrimaryAgentConfig {
+  agentId: string;
+  systemContext: string;
+  skills: string[];
+  tools: Record<string, OrchestrationToolPermission>;
+  discussion: { requiredQuestions: string[]; cutoff: string; autoProceed: boolean };
+  planning: { defaultConcurrency: "serial" | "explicit_parallel"; requiredFields: string[] };
+  review: { nodeReview: "always" | "on_failure" | "milestones"; finalReview: boolean; maxRetries: number };
+  monitoring: { timeoutMinutes: number; escalateAfterFailures: number; pauseOnBlocked: boolean };
+  version: number;
+  updatedAt: string;
+}
+
+export interface OrchestrationRun {
+  id: string;
+  workspaceId: string;
+  primaryAgentId: string;
+  sourceMessageId: string | null;
+  status: OrchestrationRunStatus;
+  phase: "discussion" | "planning" | "execution" | "review" | "completed";
+  summary: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  nodeCounts: Record<OrchestrationNodeStatus, number>;
+}
+
+export interface OrchestrationNode {
+  id: string;
+  runId: string;
+  issueId: string | null;
+  taskId: string | null;
+  title: string;
+  description: string | null;
+  type: OrchestrationNodeType;
+  status: OrchestrationNodeStatus;
+  priority: number;
+  agentId: string | null;
+  reviewStatus: "pending" | "passed" | "failed" | "skipped";
+  retryCount: number;
+  parallel: boolean;
+  dependencies: string[];
+  error: string | null;
+  result: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrchestrationWorkspace {
+  primaryAgent: Agent | null;
+  config: PrimaryAgentConfig | null;
+  activeRun: OrchestrationRun | null;
+  nodes: OrchestrationNode[];
+}
 
 export interface AcceptanceCriterion {
   text: string;
@@ -144,6 +208,7 @@ export type ChatRoomKind = "lobby" | "project";
 export type ChatMessageAuthorType = "user" | "agent" | "system";
 export type ChatMessageStatus = "queued" | "running" | "completed" | "failed" | "awaiting_selection";
 export type ChatMentionStatus = "queued" | "running" | "completed" | "failed" | "skipped";
+export type ChatSessionMode = "conversation" | "discussion" | "planning" | "execution" | "monitoring" | "review";
 
 export interface ChatRoom {
   id: string;
@@ -155,6 +220,8 @@ export interface ChatRoom {
   createdAt: string;
   participantCount: number;
   lastMessageAt: string | null;
+  mode: ChatSessionMode;
+  modeState: Record<string, unknown>;
   project?: { id: string; title: string; sourcePath: string | null; baseBranch: string | null } | null;
 }
 
@@ -200,7 +267,7 @@ export interface ChatMessageContext {
 export interface ChatRoutePreview {
   mode: "auto" | "agents";
   agents: Array<{ id: string; name: string; provider: AgentProvider; status: AgentStatus }>;
-  reason: "explicit" | "reply" | "task" | "issue" | "thread" | "only_member" | "affinity" | "availability" | "unavailable";
+  reason: "explicit" | "reply" | "task" | "issue" | "thread" | "only_member" | "primary" | "affinity" | "availability" | "unavailable";
 }
 
 export interface ChatMessage {
@@ -231,6 +298,9 @@ export interface ChatTurn {
 }
 
 export type MainAgentToolName =
+  | "list_skills"
+  | "read_skill"
+  | "inspect_task"
   | "list_projects"
   | "list_issues"
   | "list_agents"
@@ -243,7 +313,11 @@ export type MainAgentToolName =
   | "message_agent"
   | "split_issue"
   | "accept_issue"
-  | "reject_issue";
+  | "reject_issue"
+  | "create_orchestration_node"
+  | "inspect_orchestration"
+  | "review_orchestration_node"
+  | "control_orchestration";
 
 export interface MainAgentToolCall {
   id: string;
@@ -278,6 +352,7 @@ export interface MainAgentWorkspace {
   agent: Agent | null;
   participants: Agent[];
   messages: MainAgentMessage[];
+  orchestration?: OrchestrationWorkspace;
 }
 
 export interface MainAgentTurn {
@@ -688,6 +763,20 @@ export const AgentUpdateSchema = Type.Partial(Type.Omit(AgentCreateSchema, ["wor
 export type AgentCreateInput = Static<typeof AgentCreateSchema>;
 export type AgentUpdateInput = Static<typeof AgentUpdateSchema>;
 
+export const PrimaryAgentSelectionSchema = Type.Object({ agentId: Type.String({ minLength: 1 }) });
+export const PrimaryAgentConfigSchema = Type.Object({
+  systemContext: Type.String(),
+  skills: Type.Array(Type.String()),
+  tools: Type.Record(Type.String(), Type.Union([Type.Literal("allow"), Type.Literal("confirm"), Type.Literal("deny")])),
+  discussion: Type.Object({ requiredQuestions: Type.Array(Type.String()), cutoff: Type.String(), autoProceed: Type.Boolean() }),
+  planning: Type.Object({ defaultConcurrency: Type.Union([Type.Literal("serial"), Type.Literal("explicit_parallel")]), requiredFields: Type.Array(Type.String()) }),
+  review: Type.Object({ nodeReview: Type.Union([Type.Literal("always"), Type.Literal("on_failure"), Type.Literal("milestones")]), finalReview: Type.Boolean(), maxRetries: Type.Integer({ minimum: 0, maximum: 10 }) }),
+  monitoring: Type.Object({ timeoutMinutes: Type.Integer({ minimum: 1, maximum: 10080 }), escalateAfterFailures: Type.Integer({ minimum: 1, maximum: 10 }), pauseOnBlocked: Type.Boolean() }),
+});
+export type PrimaryAgentConfigInput = Static<typeof PrimaryAgentConfigSchema>;
+
+export const OrchestrationRunControlSchema = Type.Object({ action: Type.Union([Type.Literal("pause"), Type.Literal("resume"), Type.Literal("cancel"), Type.Literal("advance")]) });
+
 export const MainAgentMessageSchema = Type.Object({
   workspaceId: Type.String({ minLength: 1 }),
   content: Type.String({ minLength: 1, maxLength: 20000 }),
@@ -734,6 +823,13 @@ export const ChatParticipantCreateSchema = Type.Object({ agentId: Type.String({ 
 export const ChatParticipantParamsSchema = Type.Object({
   id: Type.String({ minLength: 1 }),
   agentId: Type.String({ minLength: 1 }),
+});
+export const ChatModeUpdateSchema = Type.Object({
+  mode: Type.Union([
+    Type.Literal("conversation"), Type.Literal("discussion"), Type.Literal("planning"),
+    Type.Literal("execution"), Type.Literal("monitoring"), Type.Literal("review"),
+  ]),
+  state: Type.Optional(Type.Record(Type.String(), Type.Any())),
 });
 
 export const AgentConversationMessageSchema = Type.Object({

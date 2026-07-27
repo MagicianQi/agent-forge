@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { screen } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderApp } from "./render.js";
 import { makeIssue, makeProject, makeAgent } from "./fixtures.js";
@@ -47,7 +47,8 @@ describe("Global Search", () => {
     await screen.findByText("AgentForge");
     await user.click(screen.getByLabelText("全局搜索"));
     await user.type(screen.getByPlaceholderText("搜索 Issue、项目或 Agent…"), "可搜索");
-    expect(await screen.findByText("可搜索的项目")).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", { name: "全局搜索" });
+    expect(await within(dialog).findByText("可搜索的项目")).toBeInTheDocument();
   });
 
   it("searches agents by name", async () => {

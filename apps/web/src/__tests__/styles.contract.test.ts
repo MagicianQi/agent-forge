@@ -27,7 +27,6 @@ describe("WebUI style contracts", () => {
     ".command-center-layout",
     ".main-agent-console",
     ".main-agent-message",
-    ".workspace-runtime",
     ".run-card",
     ".run-drawer",
     ".run-tool",
@@ -51,7 +50,7 @@ describe("WebUI style contracts", () => {
   });
 
   it("keeps the primary Agent conversation as a lightweight two-sided flow", () => {
-    expect(styles).toMatch(/\.main-agent-message\s*\{[^}]*width:\s*min\(100%,720px\)[^}]*margin:\s*0 0 26px/s);
+    expect(styles).toMatch(/\.main-agent-message\s*\{[^}]*width:\s*min\(100%,780px\)[^}]*margin:\s*0 0 26px/s);
     expect(styles).toMatch(/\.main-agent-message\.user\s*\{[^}]*margin:\s*0 0 18px auto[^}]*align-items:\s*flex-end/s);
     expect(styles).toMatch(/\.main-agent-message\.user \.message-content\s*\{[^}]*width:\s*fit-content[^}]*max-width:\s*min\(60vw,520px\)/s);
     expect(styles).toMatch(/\.message-content\s*\{[^}]*font-size:\s*11px[^}]*overflow-wrap:\s*anywhere/s);

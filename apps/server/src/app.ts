@@ -5,9 +5,9 @@ import cors from "@fastify/cors";
 import fastifyStatic from "@fastify/static";
 import { TypeBoxTypeProvider } from "@fastify/type-provider-typebox";
 import {
-  AgentConversationMessageSchema, AgentCreateSchema, AgentSessionEventsQuerySchema, AgentSessionParamsSchema, AgentSessionsQuerySchema, AgentUpdateSchema, ChatHistoryQuerySchema, ChatMessageCreateSchema, ChatMessageParamsSchema, ChatMessagesQuerySchema, ChatParticipantCreateSchema, ChatParticipantParamsSchema, ChatRoomParamsSchema, ChatRoomsQuerySchema, ChatRoutePreviewSchema, ChatToolParamsSchema, CommentCreateSchema, IssueCreateSchema,
+  AgentConversationMessageSchema, AgentCreateSchema, AgentSessionEventsQuerySchema, AgentSessionParamsSchema, AgentSessionsQuerySchema, AgentUpdateSchema, ChatHistoryQuerySchema, ChatMessageCreateSchema, ChatMessageParamsSchema, ChatMessagesQuerySchema, ChatModeUpdateSchema, ChatParticipantCreateSchema, ChatParticipantParamsSchema, ChatRoomParamsSchema, ChatRoomsQuerySchema, ChatRoutePreviewSchema, ChatToolParamsSchema, CommentCreateSchema, IssueCreateSchema,
   IssueAcceptSchema, IssueParamsSchema, IssueRejectSchema, IssueReorderSchema, IssueUpdateSchema, ProjectCreateSchema,
-  ExecutionRunEventsQuerySchema, ExecutionRunsQuerySchema, GitHistoryQuerySchema, MainAgentMessageSchema, ProjectPreflightSchema, ProjectUpdateSchema, ProviderParamsSchema, TaskRetrySchema, WorkspaceQuerySchema,
+  ExecutionRunEventsQuerySchema, ExecutionRunsQuerySchema, GitHistoryQuerySchema, MainAgentMessageSchema, OrchestrationRunControlSchema, PrimaryAgentConfigSchema, PrimaryAgentSelectionSchema, ProjectPreflightSchema, ProjectUpdateSchema, ProviderParamsSchema, TaskRetrySchema, WorkspaceQuerySchema,
 } from "@agentforge/shared";
 import { AgentForgeRepository, ConflictError, NotFoundError } from "@agentforge/db";
 import { AGENT_GREETING_PROMPT, testAgentAvailability, testProviderSelection, type AgentTestRunner } from "./agent-test.js";
@@ -43,7 +43,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   const workflow = new AgentForgeWorkflow(repository, gitManager);
   const agentRunner = options.mainAgentRunner ?? createMainAgentRunner(modelCatalog);
   const mainAgent = new MainAgentService(repository, workflow, agentRunner, (type, data) => events.emit(type, data));
-  const chat = new ChatCoordinator(repository, mainAgent, agentRunner, (type, data) => events.emit(type, data));
+  const chat = new ChatCoordinator(repository, mainAgent, agentRunner, (type, data) => events.emit(type, data), { modelCatalog });
   repository.interruptRunningGitOperations();
   await gitManager.checkAvailable();
   await gitManager.reconcileLegacyWorktrees();
@@ -78,12 +78,32 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   app.get("/api/v1/main-agent", { schema: { querystring: WorkspaceQuerySchema } }, async (request, reply) => {
     reply.header("Deprecation", "true").header("Link", '</api/v1/chat/rooms>; rel="successor-version"');
     const workspaceId = request.query.workspaceId ?? repository.ensureDefaultWorkspace().id;
-    return repository.getMainAgentWorkspace(workspaceId);
+    return { ...repository.getMainAgentWorkspace(workspaceId), orchestration: repository.getOrchestrationWorkspace(workspaceId) };
   });
   app.post("/api/v1/main-agent/messages", { schema: { body: MainAgentMessageSchema } }, async (request, reply) => {
     reply.header("Deprecation", "true").header("Link", '</api/v1/chat/rooms>; rel="successor-version"');
     const turn = await mainAgent.send(request.body.workspaceId, request.body.content);
     return reply.code(201).send(turn);
+  });
+  app.put("/api/v1/workspaces/:id/primary-agent", { schema: { params: IssueParamsSchema, body: PrimaryAgentSelectionSchema } }, async (request) => {
+    const agent = repository.setPrimaryAgent(request.params.id, request.body.agentId);
+    events.emit("agent.primary.updated", { workspaceId: request.params.id, agent });
+    return agent;
+  });
+  app.get("/api/v1/workspaces/:id/primary-agent", { schema: { params: IssueParamsSchema } }, async (request) => repository.getPrimaryAgent(request.params.id));
+  app.get("/api/v1/workspaces/:id/primary-agent/config", { schema: { params: IssueParamsSchema } }, async (request) => repository.getPrimaryAgentConfig(request.params.id));
+  app.put("/api/v1/workspaces/:id/primary-agent/config", { schema: { params: IssueParamsSchema, body: PrimaryAgentConfigSchema } }, async (request) => {
+    const config = repository.savePrimaryAgentConfig(request.params.id, request.body);
+    events.emit("agent.primary.config.updated", { workspaceId: request.params.id, config });
+    return config;
+  });
+  app.get("/api/v1/orchestration", { schema: { querystring: WorkspaceQuerySchema } }, async (request) => repository.getOrchestrationWorkspace(request.query.workspaceId ?? repository.ensureDefaultWorkspace().id));
+  app.get("/api/v1/orchestration/runs", { schema: { querystring: WorkspaceQuerySchema } }, async (request) => repository.listOrchestrationRuns(request.query.workspaceId ?? repository.ensureDefaultWorkspace().id));
+  app.get("/api/v1/orchestration/runs/:id", { schema: { params: IssueParamsSchema } }, async (request) => ({ run: repository.getOrchestrationRun(request.params.id), nodes: repository.listOrchestrationNodes(request.params.id) }));
+  app.post("/api/v1/orchestration/runs/:id/control", { schema: { params: IssueParamsSchema, body: OrchestrationRunControlSchema } }, async (request) => {
+    const run = repository.controlOrchestrationRun(request.params.id, request.body.action);
+    events.emit("orchestration.run.updated", run);
+    return run;
   });
   app.post("/api/v1/agents/:id/messages", { schema: { params: IssueParamsSchema, body: AgentConversationMessageSchema } }, async (request, reply) => {
     const turn = repository.createAgentConversationMessage(request.body.workspaceId, request.params.id, request.body.issueId, request.body.content);
@@ -123,6 +143,14 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   });
   app.get("/api/v1/chat/rooms/:id/history", { schema: { params: ChatRoomParamsSchema, querystring: ChatHistoryQuerySchema } }, async (request) => {
     return repository.searchChatHistory(request.params.id, request.query.search, request.query.limit);
+  });
+  app.patch("/api/v1/chat/rooms/:id/mode", { schema: { params: ChatRoomParamsSchema, body: ChatModeUpdateSchema } }, async (request, reply) => {
+    const room = repository.updateChatRoomMode(request.params.id, request.body.mode, request.body.state);
+    events.emit("chat.message.updated", { roomId: room.id });
+    return reply.code(200).send(room);
+  });
+  app.get("/api/v1/projects/:id/context", { schema: { params: IssueParamsSchema } }, async (request) => {
+    return repository.getProjectContext(request.params.id);
   });
 
   app.get("/api/v1/issues", async (request) => {
