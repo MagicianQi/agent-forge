@@ -57,6 +57,10 @@ export class Orchestrator {
     if (this.ticking) return;
     this.ticking = true;
     try {
+      for (const workspace of this.repository.listWorkspaces()) {
+        const created = this.repository.dispatchReadyOrchestrationNodes(workspace.id);
+        for (const task of created) this.events.emit("task.created", task);
+      }
       for (const task of this.repository.queuedTasks()) {
         if (this.running.size >= (this.options.maxConcurrent ?? 10)) break;
         const agent = this.repository.getAgent(task.agentId);

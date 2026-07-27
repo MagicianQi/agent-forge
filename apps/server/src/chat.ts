@@ -1,6 +1,8 @@
-import type { Agent, ChatMessage, ChatMentionDelivery, ChatRoutePreview, ChatToolCall, ChatTurn, MainAgentToolName } from "@agentforge/shared";
+import type { Agent, AgentProvider, ChatMessage, ChatMentionDelivery, ChatRoutePreview, ChatToolCall, ChatTurn, MainAgentToolName } from "@agentforge/shared";
 import { AgentForgeRepository, ConflictError } from "@agentforge/db";
 import type { MainAgentRunner, MainAgentService } from "./main-agent.js";
+
+const PROVIDERS: AgentProvider[] = ["claude", "codex"];
 
 type PlannedTool = { name: MainAgentToolName | "search_chat_history"; arguments: Record<string, unknown> };
 type PlannedMention = { agentId: string; reason?: string };
@@ -16,6 +18,7 @@ const CONFIRMATION_TOOLS = new Set<PlannedTool["name"]>(["accept_issue", "reject
 export interface ChatCoordinatorOptions {
   intervalMs?: number;
   maxToolRounds?: number;
+  modelCatalog?: { list(provider: string): { id: string }[] };
 }
 
 export class ChatCoordinator {
@@ -23,6 +26,7 @@ export class ChatCoordinator {
   private ticking = false;
   private readonly intervalMs: number;
   private readonly maxToolRounds: number;
+  private readonly modelCatalog: ChatCoordinatorOptions["modelCatalog"];
 
   constructor(
     private readonly repository: AgentForgeRepository,
@@ -33,6 +37,7 @@ export class ChatCoordinator {
   ) {
     this.intervalMs = options.intervalMs ?? 300;
     this.maxToolRounds = options.maxToolRounds ?? 4;
+    this.modelCatalog = options.modelCatalog;
   }
 
   start(): void {
@@ -74,12 +79,6 @@ export class ChatCoordinator {
       for (const agentId of explicitAgentIds) {
         const agent = this.repository.getAgent(agentId);
         if (agent.workspaceId !== room.workspaceId || agent.deletedAt || agent.status === "offline") throw new ConflictError("只能 @ 当前工作区的可用 Agent");
-        if (!participantIds.has(agentId)) {
-          if (room.kind !== "project") throw new ConflictError("Agent 不是该聊天室成员");
-          this.repository.addChatParticipant(room.id, agentId);
-          participantIds.add(agentId);
-          this.emit("chat.participant.updated", { roomId: room.id, agentId });
-        }
       }
     }
     const message = this.repository.createChatMessage({
@@ -92,6 +91,15 @@ export class ChatCoordinator {
       metadata: { projectId: room.projectId, routingMode: input.routing?.mode ?? (explicitAgentIds.length ? "agents" : "auto") },
     });
     const routing = this.resolveRouting(message, explicitAgentIds);
+    if (room.kind === "project") {
+      const participantIds = new Set(this.repository.listChatParticipants(room.id).map((participant) => participant.agentId));
+      for (const agentId of routing.agentIds) {
+        if (!participantIds.has(agentId)) {
+          this.repository.addChatParticipant(room.id, agentId);
+          this.emit("chat.participant.updated", { roomId: room.id, agentId });
+        }
+      }
+    }
     if (routing.agentIds.length) {
       this.repository.queueChatMentions(message.id, routing.agentIds);
     }
@@ -151,41 +159,15 @@ export class ChatCoordinator {
 
   private resolveRouting(message: ChatMessage, explicit: string[]): { agentIds: string[]; reason: ChatRoutePreview["reason"] } {
     const room = this.repository.getChatRoom(message.roomId);
-    const participants = this.repository.listChatParticipants(room.id).map((entry) => entry.agent).filter((agent) => !agent.deletedAt && agent.status !== "offline");
+    const roomParticipants = this.repository.listChatParticipants(room.id).map((entry) => entry.agent).filter((agent) => !agent.deletedAt && agent.status !== "offline");
+    const participants = roomParticipants.length || room.kind !== "project"
+      ? roomParticipants
+      : this.repository.listAgents(room.workspaceId).filter((agent) => !agent.deletedAt && agent.status !== "offline");
     const participantIds = new Set(participants.map((agent) => agent.id));
-    if (explicit.length) {
-      const selected = [...new Set(explicit)].filter((id) => participantIds.has(id)).slice(0, 3);
-      if (selected.length !== [...new Set(explicit)].length) throw new ConflictError("只能 @ 当前聊天室的可用 Agent");
-      return { agentIds: selected, reason: "explicit" };
-    }
-    if (message.replyToId) {
-      const reply = this.repository.getChatMessage(message.replyToId);
-      if (reply.authorAgentId && participantIds.has(reply.authorAgentId)) return { agentIds: [reply.authorAgentId], reason: "reply" };
-    }
-    if (message.taskId) {
-      const task = this.repository.getTask(message.taskId, true);
-      if (participantIds.has(task.agentId)) return { agentIds: [task.agentId], reason: "task" };
-    }
-    if (message.issueId) {
-      const issue = this.repository.getIssue(message.issueId);
-      if (issue.assigneeId && participantIds.has(issue.assigneeId)) return { agentIds: [issue.assigneeId], reason: "issue" };
-    }
-    const threadAgents = this.repository.sqlite.prepare(
-      "SELECT author_agent_id FROM chat_message WHERE root_message_id=? AND author_agent_id IS NOT NULL ORDER BY sequence DESC LIMIT 1",
-    ).get(message.rootMessageId) as { author_agent_id?: string } | undefined;
-    if (threadAgents?.author_agent_id && participantIds.has(threadAgents.author_agent_id)) return { agentIds: [threadAgents.author_agent_id], reason: "thread" };
-    if (participants.length === 1) return { agentIds: [participants[0]!.id], reason: "only_member" };
-
-    const normalized = message.content.toLowerCase();
-    const scored = participants.map((agent) => {
-      const affinity = agent.taskAffinity?.toLowerCase().split(/[\s,，;；]+/).filter(Boolean) ?? [];
-      const affinityScore = affinity.reduce((score, keyword) => score + (normalized.includes(keyword) ? 4 : 0), 0);
-      const statusScore = agent.status === "idle" ? 2 : agent.status === "working" ? -2 : 0;
-      const loadScore = -Math.min(3, agent.activeTaskCount ?? 0);
-      return { agent, score: affinityScore + statusScore + loadScore, affinityScore };
-    }).sort((left, right) => right.score - left.score || left.agent.name.localeCompare(right.agent.name));
-    if (!scored.length) return { agentIds: [], reason: "unavailable" };
-    return { agentIds: [scored[0]!.agent.id], reason: scored[0]!.affinityScore > 0 ? "affinity" : "availability" };
+    // @Agent is an intent hint only. The primary Agent remains the sole execution entry point.
+    const primary = participants.find((agent) => agent.isPrimary) ?? this.repository.listAgents(room.workspaceId).find((agent) => agent.isPrimary && !agent.deletedAt && agent.status !== "offline");
+    if (primary) return { agentIds: [primary.id], reason: "primary" };
+    return { agentIds: [], reason: "unavailable" };
   }
 
   private routePreview(agentIds: string[], reason: ChatRoutePreview["reason"], mode: ChatRoutePreview["mode"]): ChatRoutePreview {
@@ -216,6 +198,24 @@ export class ChatCoordinator {
     const source = this.repository.getChatMessage(mention.messageId);
     const room = this.repository.getChatRoom(source.roomId);
     const agent = this.repository.getAgent(mention.agentId);
+    if (agent.isPrimary) {
+      try {
+        const turn = await this.toolService.send(room.workspaceId, source.content);
+        const response = this.repository.createChatMessage({ roomId: room.id, authorType: "agent", authorAgentId: agent.id, content: turn.assistant.content, replyToId: source.id, rootMessageId: source.rootMessageId, issueId: source.issueId, metadata: { orchestration: true, mainAgentMessageId: turn.assistant.id } });
+        this.repository.copyMainAgentToolCallsToChatMessage(turn.assistant.id, response.id);
+        const responseWithTools = this.repository.getChatMessage(response.id);
+        this.repository.completeChatMention(mention.id, responseWithTools.id);
+        this.emit("chat.message.created", responseWithTools);
+        this.emit("chat.mention.updated", this.repository.getChatMention(mention.id));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const failure = this.repository.createChatMessage({ roomId: room.id, authorType: "system", content: `主 Agent 回复失败：${message}`, replyToId: source.id, rootMessageId: source.rootMessageId, issueId: source.issueId, status: "failed", metadata: { orchestration: true } });
+        this.repository.completeChatMention(mention.id, failure.id, message);
+        this.emit("chat.message.created", failure);
+        this.emit("chat.mention.updated", this.repository.getChatMention(mention.id));
+      }
+      return;
+    }
     const active = this.repository.sqlite.prepare(
       "SELECT t.id,t.issue_id FROM task t WHERE t.agent_id=? AND t.deleted_at IS NULL AND t.status IN ('queued','dispatched','running') ORDER BY t.created_at LIMIT 1",
     ).get(agent.id) as { id: string; issue_id: string } | undefined;
@@ -310,7 +310,8 @@ export class ChatCoordinator {
       this.repository.saveChatAgentState(room.id, agent.id, { providerSessionId: sessionId, lastSeenSequence: response.sequence, memorySummary: memory });
       this.emit(responseDraft ? "chat.message.updated" : "chat.message.created", response);
       this.emit("chat.mention.updated", this.repository.getChatMention(mention.id));
-      this.queueAgentHandoffs(response, agent, plannedMentions, mention.hopCount + 1);
+      // Worker handoffs are planned as orchestration nodes by the primary Agent;
+      // chat mentions never create a second execution chain.
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (responseDraft) {
@@ -360,10 +361,35 @@ export class ChatCoordinator {
     const agents = this.repository.listChatParticipants(roomId).map(({ agent: participant }) => ({
       id: participant.id, name: participant.name, status: participant.status, taskAffinity: participant.taskAffinity,
     }));
-    return `你是 AgentForge 聊天室成员 ${agent.name}。这是只读对话环境；不能直接修改文件。需要正式修改时必须调用受控工具创建或指派 Issue。\n` +
+
+    // 项目上下文压缩摘要（当 Agent 被分配到项目任务时注入）
+    let projectContext = "";
+    if (room.projectId) {
+      const ctx = this.repository.getProjectContext(room.projectId);
+      if (ctx.compressedSummary) {
+        projectContext = `\n项目历史摘要（${ctx.messageCount} 条消息压缩）：\n${ctx.compressedSummary}\n`;
+      }
+    }
+
+    // 主 Agent 全局视角（跨项目摘要）
+    let globalContext = "";
+    if (agent.isPrimary) {
+      const allRooms = this.repository.listChatRooms(room.workspaceId).filter((r) => r.kind === "project" && r.lastMessageAt);
+      const projectSummaries = allRooms.slice(0, 5).map((r) => {
+        const ctx = r.projectId ? this.repository.getProjectContext(r.projectId) : null;
+        return `- ${r.title}: ${ctx?.messageCount ?? 0} 条消息${ctx?.compressedSummary ? " — " + ctx.compressedSummary.slice(0, 100) : ""}`;
+      });
+      if (projectSummaries.length) {
+        globalContext = `\n你负责的所有项目：\n${projectSummaries.join("\n")}\n`;
+      }
+      globalContext += "\n工作方式由你根据用户目标、上下文和当前状态自行判断；不要要求用户选择会话模式。\n";
+    }
+
+    return `你是 AgentForge 聊天室成员 ${agent.name}${agent.isPrimary ? "（主 Agent，负责编排和调度）" : ""}。这是只读对话环境；不能直接修改文件。需要正式修改时必须调用受控工具创建或指派 Issue。\n` +
       `只输出 JSON，不要 Markdown 围栏：{"message":"公开回复","tools":[],"mentions":[{"agentId":"ID或名称","reason":"原因"}],"memory":"仅供你下次使用的简短私有摘要"}。\n` +
       `tools 最多 8 个，可用：${[...CHAT_TOOL_NAMES].join(", ")}。mentions 最多 3 个，不可提及自己；只有确需另一 Agent 接力时才使用。\n` +
-      `房间：${JSON.stringify(room)}\n成员：${JSON.stringify(agents)}\n项目 Issues：${JSON.stringify(issues)}\n你的工作说明：${agent.instructions ?? "无"}\n你的私有摘要：${memory ?? "无"}\n` +
+      `房间：${JSON.stringify({ id: room.id, kind: room.kind, title: room.title })}\n成员：${JSON.stringify(agents)}\n项目 Issues：${JSON.stringify(issues)}\n你的工作说明：${agent.instructions ?? "无"}\n你的私有摘要：${memory ?? "无"}\n` +
+      `${projectContext}${globalContext}` +
       `未读消息：${JSON.stringify(missed.map(compactMessage))}\n当前线程：${JSON.stringify(thread.map(compactMessage))}\n当前消息：${JSON.stringify(compactMessage(source))}`;
   }
 }

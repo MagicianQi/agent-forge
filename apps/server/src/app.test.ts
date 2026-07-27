@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentForgeRepository } from "@agentforge/db";
 import { buildServer } from "./app.js";
+import { parsePlannedResponse } from "./main-agent.js";
 import { LocalModelCatalog, type ProviderModelCatalog } from "./model-catalog.js";
 
 const servers: Awaited<ReturnType<typeof buildServer>>[] = [];
@@ -19,6 +20,35 @@ const modelCatalog: ProviderModelCatalog = {
 };
 
 describe("AgentForge API", () => {
+  it("parses Longcat controlled tool markup without leaking unsupported commands", () => {
+    const parsed = parsePlannedResponse("<longcat_tool_call>list_agents <longcat_arg_key>search</longcat_arg_key> <longcat_arg_value>worker</longcat_arg_value></longcat_tool_call>");
+    expect(parsed.tools).toEqual([{ name: "list_agents", arguments: { search: "worker" } }]);
+    const blocked = parsePlannedResponse("<longcat_tool_call>Bash <longcat_arg_key>command</longcat_arg_key> <longcat_arg_value>rm -rf project</longcat_arg_value></longcat_tool_call>");
+    expect(blocked.tools).toEqual([]);
+    expect(blocked.message).not.toContain("rm -rf project");
+  });
+
+  it("gives the primary Agent project skills and execution-inspection tools", async () => {
+    const repository = diskRepository();
+    let round = 0;
+    const app = await buildServer({
+      repository, daemon: false, staticDir: false, logger: false, modelCatalog,
+      mainAgentRunner: async () => {
+        if (round++ === 0) return { text: JSON.stringify({ message: "先读取项目规范。", tools: [{ name: "list_skills", arguments: {} }] }), sessionId: "skill-session" };
+        return { text: JSON.stringify({ message: "已读取规范。", tools: [{ name: "read_skill", arguments: { name: "e2e-testing" } }] }), sessionId: "skill-session" };
+      },
+    });
+    servers.push(app);
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "总控", provider: "codex", model: "gpt-5.6-sol", isPrimary: true });
+    const response = await app.inject({ method: "POST", url: "/api/v1/main-agent/messages", payload: { workspaceId: workspace.id, content: "规划一次浏览器测试" } });
+    expect(response.statusCode).toBe(201);
+    expect(response.json().assistant.tools).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "list_skills", status: "completed", result: expect.arrayContaining([expect.objectContaining({ name: "e2e-testing" })]) }),
+      expect.objectContaining({ name: "read_skill", status: "completed", result: expect.objectContaining({ name: "e2e-testing", content: expect.stringContaining("E2E") }) }),
+    ]));
+  });
+
   it("uses an explicitly mentioned room Agent to execute controlled workspace tools", async () => {
     const repository = diskRepository();
     let round = 0;
@@ -30,15 +60,20 @@ describe("AgentForge API", () => {
     });
     servers.push(app);
     const workspace = repository.ensureDefaultWorkspace();
-    const agent = repository.createAgent({ workspaceId: workspace.id, name: "规划 Agent", provider: "codex", model: "gpt-5.6-sol" });
+    const agent = repository.createAgent({ workspaceId: workspace.id, name: "规划 Agent", provider: "codex", model: "gpt-5.6-sol", isPrimary: true });
     const room = repository.ensureChatLobby(workspace.id);
     const response = await app.inject({ method: "POST", url: `/api/v1/chat/rooms/${room.id}/messages`, payload: { content: "创建一个只读需求", mentionAgentIds: [agent.id] } });
     expect(response.statusCode).toBe(201);
     expect(response.json()).toMatchObject({ message: { content: "创建一个只读需求", mentions: [{ agentId: agent.id, status: "queued" }] } });
     for (let attempt = 0; attempt < 80 && !repository.listIssues(workspace.id).length; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
     expect(repository.listIssues(workspace.id)).toEqual([expect.objectContaining({ title: "主 Agent 创建的需求", executionMode: "read_only" })]);
+    for (let attempt = 0; attempt < 80 && !repository.listChatMessages(room.id).some((message) => message.authorType === "agent"); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 10));
     const messages = (await app.inject({ method: "GET", url: `/api/v1/chat/rooms/${room.id}/messages` })).json();
-    expect(messages).toEqual(expect.arrayContaining([expect.objectContaining({ authorType: "agent", authorAgentId: agent.id })]));
+    expect(messages).toEqual(expect.arrayContaining([expect.objectContaining({
+      authorType: "agent",
+      authorAgentId: agent.id,
+      tools: [expect.objectContaining({ name: "create_issue", status: "completed", result: expect.objectContaining({ title: "主 Agent 创建的需求" }) })],
+    })]));
   });
 
   it("queues a visible conversation instruction for an Issue Agent", async () => {

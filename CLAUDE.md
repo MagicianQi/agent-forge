@@ -23,6 +23,16 @@ pnpm agentforge -- issue list      # run the CLI via tsx without building
 
 `pnpm dev` starts Fastify and Vite but **intentionally does not run the task daemon** — agent tasks won't execute. Use `pnpm start` (or `agentforge web`) for the full daemon. The Vite dev server proxies `/api` to `127.0.0.1:4317`. Set `AGENTFORGE_DIR=<path>` to use an isolated data directory instead of `~/.agentforge`.
 
+### Node version setup
+
+The default `node` on this system is v20, but the project requires v24. Use `export PATH="/opt/homebrew/opt/node@24/bin:$PATH"` before running commands. Note: `pnpm` itself is installed under Node 20, so `pnpm rebuild` uses Node 20's node-gyp — native modules (better-sqlite3) compiled for v20 will fail with `ERR_DLOPEN_FAILED` under v24. To rebuild for v24:
+
+```sh
+export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
+cd node_modules/.pnpm/better-sqlite3@*/node_modules/better-sqlite3
+npx node-gyp rebuild --release
+```
+
 ### Running tests
 
 Vitest is invoked at the root with no workspace config; it discovers `*.test.ts` files across all packages and apps. The root `pnpm test` runs the web suite (MSW + jsdom) first, then `vitest run --exclude 'apps/web/**'` for the packages:
@@ -35,6 +45,21 @@ pnpm --filter @agentforge/web test                 # web UI tests only (MSW)
 ```
 
 Web tests live in `apps/web/src/__tests__/` and mock the API with MSW (`handlers.ts` + `fixtures.ts`). Package tests use in-memory SQLite (`path: ":memory:"`) for service logic and temp on-disk DBs for backup/migration behavior.
+
+### E2E tests (Playwright)
+
+**Important**: Use `pnpm test:e2e`, NOT `npx playwright test` — the bare `playwright` binary resolves to Vitest in this project and the E2E config is only loaded via the `test:e2e` script (`--config=e2e/playwright.config.ts`).
+
+```sh
+pnpm test:e2e                           # run all E2E tests
+pnpm test:e2e exploratory.spec.ts       # run one spec
+pnpm test:e2e:ui                        # Playwright UI mode (best for debugging)
+E2E_HEADED=true E2E_SLOWMO=200 pnpm test:e2e exploratory.spec.ts  # visible browser
+```
+
+The `webServer` config in `playwright.config.ts` auto-starts the E2E server (via `e2e/fixtures/bootstrap-entry.ts`) and waits for `/api/v1/health`. The test server uses a **noop model catalog** to avoid spawning real CLI processes — without this, `probeModelsDaily` would spawn Claude/Codex binaries on first run (no cache) and silently hang startup. Similarly, `e2e/fixtures/fake-runner.ts` provides a fake `MainAgentRunner` so tests don't invoke real agents.
+
+E2E test helpers live in `e2e/support/helpers.ts` (`ChatPage`, `IssuesPage`, etc.) and seed data via `e2e/fixtures/seed.ts` (direct `fetch` to `/api/v1`). The exploratory DFS crawler framework lives in `e2e/support/exploratory/`.
 
 ## Architecture
 
@@ -95,6 +120,7 @@ Pure functions, no I/O — this is where status-transition and dispatch rules li
 - `events.ts` — in-process `EventHub` (pub/sub) that broadcasts to the SSE endpoint (`/api/v1/events`). The web UI subscribes to these events for live updates.
 - `git-manager.ts`, `delivery-evidence.ts`, `model-catalog.ts`, `workflow.ts`, `agent-test.ts` — workspace/worktree mgmt, before/after diffing, daily model probing, issue/project acceptance workflow, and agent "greeting" health checks.
 - The server decorates Fastify with `repository` and `orchestrator`; `onReady` starts both daemons (unless `daemon: false`), `onClose` stops them and closes the DB.
+- **Model probe on startup**: `buildServer()` calls `probeModelsDaily()` which spawns real Claude/Codex CLI processes (30s timeout each) to test model availability. On first run (no cache) this adds significant startup latency. The E2E test server bypasses this with a noop `modelCatalog` (see `e2e/fixtures/test-server.ts`). Runtime probe results are cached in SQLite (`provider-model-probe-daily-v1`) keyed by local date + model signature.
 
 ### CLI (`apps/cli`)
 

@@ -62,7 +62,7 @@ describe("App Shell", () => {
     renderApp({ route: "/" });
     await screen.findByLabelText("选择聊天室");
 
-    await user.click(screen.getByText("Issue"));
+    await user.click(screen.getByRole("link", { name: "Issue" }));
     expect(await screen.findByText("Issues", { selector: "h1" })).toBeInTheDocument();
 
     await user.click(screen.getByText("项目"));

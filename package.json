@@ -10,8 +10,12 @@
   "scripts": {
     "dev": "concurrently -n server,web -c blue,magenta \"pnpm --filter @agentforge/server dev\" \"pnpm --filter @agentforge/web dev\"",
     "build": "pnpm --filter @agentforge/web build && pnpm --filter @agentforge/server build && pnpm --filter @agentforge/cli build",
-    "test": "pnpm --filter @agentforge/web test && vitest run --exclude 'apps/web/**'",
+    "test": "pnpm --filter @agentforge/web test && vitest run --exclude 'apps/web/**' --exclude 'e2e/**'",
     "test:watch": "vitest",
+    "test:e2e": "playwright test --config=e2e/playwright.config.ts",
+    "test:e2e:ui": "playwright test --config=e2e/playwright.config.ts --ui",
+    "test:e2e:chat": "playwright test --config=e2e/playwright.config.ts chat",
+    "prettest:e2e": "rimraf .agentforge-e2e",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "start": "node apps/cli/dist/index.cjs web",
     "agentforge": "tsx apps/cli/src/index.ts"
@@ -22,11 +26,14 @@
     "@testing-library/user-event": "^14.6.1",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^20.17.30",
+    "@playwright/mcp": "^0.0.78",
+    "@playwright/test": "^1.53.0",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "concurrently": "^9.1.2",
     "jsdom": "^25.0.1",
     "msw": "^2.15.0",
+    "rimraf": "^6.0.1",
     "tsx": "^4.19.3",
     "typescript": "^5.8.3",
     "vitest": "^3.1.2"

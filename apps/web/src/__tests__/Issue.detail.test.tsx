@@ -49,7 +49,7 @@ describe("Issue Detail", () => {
     expect(await screen.findByDisplayValue("新标题")).toBeInTheDocument();
   });
 
-  it("changes assignee", async () => {
+  it("keeps worker assignment under primary Agent control", async () => {
     __resetStores();
     const agent = makeAgent({ id: "agent-1", name: "builder" });
     __seedAgents([agent]);
@@ -58,9 +58,7 @@ describe("Issue Detail", () => {
     const user = userEvent.setup();
     renderApp({ route: "/issues/issue-1" });
     await screen.findByDisplayValue("分配测试");
-    const assigneeSelect = screen.getByRole("combobox", { name: /负责人/ });
-    await user.selectOptions(assigneeSelect, "agent-1");
-    expect(await screen.findByDisplayValue("builder")).toBeInTheDocument();
+    expect(screen.getByText("由主 Agent 规划")).toBeInTheDocument();
   });
 
   it("changes priority", async () => {

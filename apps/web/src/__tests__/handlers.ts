@@ -5,6 +5,7 @@ import type {
   ProjectGitDetail, AgentSessionsPage, AgentSessionDetail, AgentSessionEventsPage,
   AgentSessionKind, TaskEvent, AgentTestResult, ProviderModelOption, IssueAcceptanceDetail,
   PermanentDeleteResult, AgentPermanentDeleteResult, ChatMentionDelivery, ChatMessage, ChatRoom, ExecutionRunDetail, ExecutionRunSummary, MainAgentMessage,
+  OrchestrationWorkspace,
 } from "@agentforge/shared";
 import {
   makeWorkspace, makeProject, makeAgent, makeIssue, makeTask, makeOverview,
@@ -125,6 +126,7 @@ export const handlers = [
   }),
 
   http.get("/api/v1/main-agent", () => HttpResponse.json({ agent: agents.find((agent) => agent.isPrimary && !agent.deletedAt) ?? null, participants: agents.filter((agent) => !agent.deletedAt), messages: mainAgentMessages })),
+  http.get("/api/v1/orchestration", () => HttpResponse.json<OrchestrationWorkspace>({ primaryAgent: agents.find((agent) => agent.isPrimary && !agent.deletedAt) ?? null, config: null, activeRun: null, nodes: [] })),
   http.post("/api/v1/main-agent/messages", async ({ request }) => {
     const body = await request.json() as { workspaceId: string; content: string };
     const agent = agents.find((item) => item.isPrimary && !item.deletedAt);
@@ -150,8 +152,8 @@ export const handlers = [
   }),
   http.get("/api/v1/chat/rooms", ({ request }) => {
     const workspaceId = new URL(request.url).searchParams.get("workspaceId") ?? workspaces[0]!.id;
-    const lobby: ChatRoom = { id: `lobby-${workspaceId}`, workspaceId, projectId: null, kind: "lobby", title: "工作区大厅", archivedAt: null, createdAt: "2026-07-21T08:00:00.000Z", participantCount: agents.filter((agent) => !agent.deletedAt).length, lastMessageAt: chatMessages.at(-1)?.createdAt ?? null, project: null };
-    const projectRooms: ChatRoom[] = projects.filter((project) => !project.deletedAt).map((project) => ({ id: `project-${project.id}`, workspaceId, projectId: project.id, kind: "project", title: project.title, archivedAt: null, createdAt: project.createdAt, participantCount: (chatParticipantIds[`project-${project.id}`] ?? []).length, lastMessageAt: null, project: { id: project.id, title: project.title, sourcePath: project.sourcePath, baseBranch: project.baseBranch } }));
+    const lobby: ChatRoom = { id: `lobby-${workspaceId}`, workspaceId, projectId: null, kind: "lobby", title: "工作区大厅", archivedAt: null, createdAt: "2026-07-21T08:00:00.000Z", participantCount: agents.filter((agent) => !agent.deletedAt).length, lastMessageAt: chatMessages.at(-1)?.createdAt ?? null, mode: "conversation", modeState: {}, project: null };
+    const projectRooms: ChatRoom[] = projects.filter((project) => !project.deletedAt).map((project) => ({ id: `project-${project.id}`, workspaceId, projectId: project.id, kind: "project", title: project.title, archivedAt: null, createdAt: project.createdAt, participantCount: (chatParticipantIds[`project-${project.id}`] ?? []).length, lastMessageAt: null, mode: "conversation" as const, modeState: {}, project: { id: project.id, title: project.title, sourcePath: project.sourcePath, baseBranch: project.baseBranch } }));
     return HttpResponse.json([lobby, ...projectRooms]);
   }),
   http.get("/api/v1/chat/rooms/:id/messages", ({ params }) => HttpResponse.json(chatMessages.filter((message) => message.roomId === params.id || (message.roomId === "lobby-room" && String(params.id).startsWith("lobby-"))))),

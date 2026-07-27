@@ -18,6 +18,12 @@
       "sourceType": "github",
       "skillPath": "plugins/ui-design/skills/interaction-design/SKILL.md",
       "computedHash": "1fac9a5aff8463e98b935a0a1b48452d71afcfa50a3bc4b7af9510bfdd8a1731"
+    },
+    "e2e-testing": {
+      "source": "local",
+      "sourceType": "local",
+      "skillPath": "skills/e2e-testing/SKILL.md",
+      "computedHash": "e2e-browser-automation"
     }
   }
 }
