@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentForgeRepository } from "@agentforge/db";
 import { ChatCoordinator } from "./chat.js";
@@ -7,9 +11,11 @@ import { GitManager } from "./git-manager.js";
 
 const coordinators: ChatCoordinator[] = [];
 const repositories: AgentForgeRepository[] = [];
+const directories: string[] = [];
 afterEach(async () => {
   while (coordinators.length) await coordinators.pop()!.stop();
   while (repositories.length) repositories.pop()!.close();
+  while (directories.length) rmSync(directories.pop()!, { recursive: true, force: true });
 });
 
 function setup(response: (agentName: string) => Record<string, unknown>) {
@@ -31,6 +37,32 @@ async function waitFor(check: () => boolean): Promise<void> {
 }
 
 describe("persistent multi-agent chat routing", () => {
+  it("bootstraps an explicit project request into a load, exploration Issue and orchestration node", async () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" }); repositories.push(repository);
+    const workspace = repository.ensureDefaultWorkspace();
+    const primary = repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const worker = repository.createAgent({ workspaceId: workspace.id, name: "explorer", provider: "codex", model: "test" });
+    const root = mkdtempSync(join(tmpdir(), "agentforge-main-agent-")); directories.push(root);
+    mkdirSync(root, { recursive: true }); writeFileSync(join(root, "README.md"), "video clone\n");
+    execFileSync("git", ["init", "-b", "main", root], { stdio: "ignore" });
+    execFileSync("git", ["-C", root, "add", "-A"], { stdio: "ignore" });
+    execFileSync("git", ["-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"], { stdio: "ignore" });
+    const workflow = new AgentForgeWorkflow(repository, new GitManager(repository));
+    const runner = async ({ agent }: { agent: { id: string } }) => ({ text: JSON.stringify({ message: `${agent.id} 已开始执行探索`, tools: [] }), sessionId: "main-session" });
+    const main = new MainAgentService(repository, workflow, runner);
+    const turn = await main.send(workspace.id, `加载${root}项目，先探索实现方案，再实现代码`);
+    const projects = repository.listProjects(workspace.id);
+    const issues = repository.listIssues(workspace.id);
+    const runs = repository.listOrchestrationRuns(workspace.id);
+    expect(turn.assistant.status).toBe("completed");
+    expect(projects).toHaveLength(1);
+    expect(projects[0]?.sourcePath).toBe(realpathSync(root));
+    expect(issues[0]).toMatchObject({ projectId: projects[0]?.id, executionMode: "read_only", assigneeId: worker.id });
+    expect(repository.listOrchestrationNodes(runs[0]!.id)[0]).toMatchObject({ issueId: issues[0]?.id, agentId: worker.id, status: "ready" });
+    expect((repository.sqlite.prepare("SELECT name FROM main_agent_tool_call WHERE message_id=? ORDER BY created_at").all(turn.assistant.id) as Array<{ name: string }>).map((row) => row.name)).toEqual(["load_project", "list_agents", "create_issue"]);
+    expect(primary.isPrimary).toBe(true);
+  });
+
   it("runs explicit mentions sequentially and stores isolated provider sessions", async () => {
     const { repository, workspace, coordinator } = setup((name) => ({ message: `${name} 已回复`, tools: [], mentions: [], memory: `${name} memory` }));
     const first = repository.createAgent({ workspaceId: workspace.id, name: "规划", provider: "codex", model: "test", isPrimary: true });

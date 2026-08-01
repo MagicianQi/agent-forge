@@ -61,7 +61,7 @@ export default function App() {
         client.invalidateQueries({ queryKey: ["agent-session"] });
       }, 500);
     };
-    for (const event of ["issue.created", "issue.updated", "issue.accepted", "issue.rejected", "issue.deleted", "issue.restored", "issue.permanently_deleted", "issues.reordered", "comment.created", "agent.created", "agent.updated", "agent.deleted", "agent.restored", "agent.greeting", "agent.conversation.updated", "project.created", "project.updated", "project.deleted", "project.restored", "project.permanently_deleted", "task.created", "task.updated", "task.deleted", "task.restored", "task.permanently_deleted", "chat.message.created", "chat.message.updated", "chat.mention.updated", "chat.tool.started", "chat.tool.completed", "chat.tool.failed", "chat.tool.cancelled", "chat.participant.updated"]) stream.addEventListener(event, refresh);
+    for (const event of ["issue.created", "issue.updated", "issue.accepted", "issue.rejected", "issue.deleted", "issue.restored", "issue.permanently_deleted", "issues.reordered", "comment.created", "agent.created", "agent.updated", "agent.deleted", "agent.restored", "agent.greeting", "agent.conversation.updated", "project.created", "project.updated", "project.deleted", "project.restored", "project.permanently_deleted", "task.created", "task.updated", "task.deleted", "task.restored", "task.permanently_deleted", "chat.message.created", "chat.message.updated", "chat.mention.updated", "chat.tool.started", "chat.tool.completed", "chat.tool.failed", "chat.tool.cancelled", "chat.participant.updated", "main_agent.message.started", "main_agent.message.completed", "main_agent.message.failed", "main_agent.tool.started", "main_agent.tool.completed", "main_agent.tool.failed", "orchestration.node.updated", "orchestration.run.updated"]) stream.addEventListener(event, refresh);
     stream.addEventListener("task.event", refreshTaskEvents);
     stream.addEventListener("agent.permanently_deleted", () => client.invalidateQueries({ queryKey: ["agents"] }));
     return () => { stream.close(); if (taskEventTimer) clearTimeout(taskEventTimer); };
@@ -234,7 +234,7 @@ function DashboardPage() {
             <span className={`primary-agent-mode ${orchestration.data?.activeRun ? "active" : "idle"}`} aria-label={`当前模式：${orchestration.data?.activeRun ? orchestrationPhaseLabels[orchestration.data.activeRun.phase] : "待命"}`}><i aria-hidden="true" />{orchestration.data?.activeRun ? orchestrationPhaseLabels[orchestration.data.activeRun.phase] : "待命"}</span>
           </div>
         </header>
-        <div className="main-agent-timeline" ref={timelineRef}>{messages.isLoading ? <PageLoading /> : messages.data?.length ? messages.data.map((message) => <ChatMessageView message={message} key={message.id} onReply={beginReply} />) : <ChatWelcome room={room} onPrompt={setContent} />}</div>
+        <div className="main-agent-timeline" ref={timelineRef}>{room?.kind === "lobby" && orchestration.data?.activeRun && <OrchestrationProgressPanel orchestration={orchestration.data} agents={workspaceAgents.data ?? []} />}{messages.isLoading ? <PageLoading /> : messages.data?.length ? messages.data.map((message) => <ChatMessageView message={message} roomKind={room?.kind} key={message.id} onReply={beginReply} />) : <ChatWelcome room={room} onPrompt={setContent} />}</div>
         <div className="main-agent-composer chat-composer">
           {replyTo && <div className="composer-context"><span><CornerUpLeft />回复 {replyTo.authorName}<button aria-label="取消回复" onClick={() => setReplyTo(null)}><X /></button></span></div>}
           <div className="chat-compose-shell">
@@ -332,14 +332,31 @@ function RoomSwitcher({ rooms, room, onChange }: { rooms: ChatRoom[]; room: Chat
 
 function ChatWelcome({ room, onPrompt }: { room: ChatRoom | null; onPrompt: (value: string) => void }) { const prompts = ["@一位 Agent 帮我梳理当前项目", "规划需求并拆分为可执行的 Issues", "检查当前运行状态和待验收内容"]; return <div className="main-agent-welcome"><div className="welcome-sigil"><MessageSquare /></div><span>{room?.title ?? "聊天室"}</span><h2>让 Agents 在同一条对话里协作</h2><p>公共消息会持久保存。只有被 @ 或被路由到的 Agent 才会运行，其他成员下次唤醒时自动补齐上下文。</p><div>{prompts.map((prompt) => <button key={prompt} onClick={() => onPrompt(prompt)}>{prompt}<ChevronRight /></button>)}</div></div>; }
 
-function ChatMessageView({ message, onReply }: { message: ChatMessage; onReply: (message: ChatMessage) => void }) {
+function OrchestrationProgressPanel({ orchestration, agents }: { orchestration: OrchestrationWorkspace; agents: Agent[] }) {
+  const run = orchestration.activeRun;
+  if (!run) return null;
+  const nodes = orchestration.nodes ?? [];
+  const completed = nodes.filter((node) => node.status === "completed").length;
+  const active = nodes.filter((node) => node.status === "running" || node.status === "review").length;
+  const blocked = nodes.filter((node) => node.status === "blocked" || node.status === "failed").length;
+  const agentName = (agentId: string | null) => agents.find((agent) => agent.id === agentId)?.name ?? "待分配";
+  return <section className="orchestration-strip" data-testid="orchestration-progress" aria-label="实时执行进度">
+    <div className="orchestration-summary"><span className="orchestration-kicker"><i className="orchestration-live-dot" />实时执行进度</span><strong>{orchestrationPhaseLabels[run.phase]}</strong><span>{compactOrchestrationSummary(run.summary)}</span></div>
+    <div className="orchestration-progress"><b>{completed}/{nodes.length} 完成</b><span>{active} 执行中</span><span>{blocked} 阻塞/失败</span></div>
+    <div className="orchestration-node-list">{nodes.map((node) => <div className={`orchestration-node ${node.status}`} key={node.id}><span className="orchestration-node-state" aria-hidden="true" /><div className="orchestration-node-main"><strong>{node.title}</strong><small>{agentName(node.agentId)} · {node.dependencies.length ? `${node.dependencies.length} 个前置依赖` : "无前置依赖"}</small></div><span className="orchestration-node-status">{orchestrationNodeLabels[node.status]}</span></div>)}</div>
+  </section>;
+}
+
+function ChatMessageView({ message, roomKind, onReply }: { message: ChatMessage; roomKind?: ChatRoom["kind"]; onReply: (message: ChatMessage) => void }) {
   const user = message.authorType === "user"; const system = message.authorType === "system"; const handoff = !user && message.mentions.some((mention) => mention.hopCount > 0);
+  const lobbyAssistant = roomKind === "lobby" && !user;
   return <article className={`main-agent-message ${user ? "user" : system ? "system" : "assistant"} ${message.status}`}>
     <div className="message-author">{user ? <span className="avatar">你</span> : system ? <span className="agent-orb mini system"><Command /></span> : <span className="agent-orb mini"><Bot /></span>}<strong>{message.authorName}</strong>{message.issueId && <a className="message-context" href={`/issues/${message.issueId}`}>关联 Issue</a>}{message.taskId && <span className="delivery-state delivered">执行中指令</span>}<time>{relativeTime(message.createdAt)}</time></div>
     {message.replyToId && <div className="message-reply-marker"><CornerUpLeft />延续上一条对话</div>}
-    <div className="message-content">{user ? <p>{message.content}</p> : <MarkdownMessage text={message.content} />}</div>
-    {message.mentions.length > 0 && <div className={`mention-deliveries ${handoff ? "handoff" : ""}`}>{handoff && <b>Agent 接力</b>}{message.mentions.map((mention) => <span className={mention.status} key={mention.id}>@{mention.agent.name} · {mention.status === "queued" ? "排队" : mention.status === "running" ? "回复中" : mention.status === "completed" ? "已回复" : "失败"}</span>)}</div>}
-    {message.tools.length > 0 && <div className="main-agent-tools">{message.tools.map((tool) => <ChatToolCard tool={tool} key={tool.id} />)}</div>}
+    <div className="message-content">{user ? <p>{message.content}</p> : <MarkdownMessage text={lobbyAssistant ? cleanAgentMessage(message.content) : message.content} />}</div>
+    {!lobbyAssistant && message.mentions.length > 0 && <div className={`mention-deliveries ${handoff ? "handoff" : ""}`}>{handoff && <b>Agent 接力</b>}{message.mentions.map((mention) => <span className={mention.status} key={mention.id}>@{mention.agent.name} · {mention.status === "queued" ? "排队" : mention.status === "running" ? "回复中" : mention.status === "completed" ? "已回复" : "失败"}</span>)}</div>}
+    {lobbyAssistant && message.tools.length > 0 && <div className="message-progress-note"><Activity />主 Agent 已完成 {message.tools.filter((tool) => tool.status === "completed").length} 个工作步骤{message.tools.some((tool) => tool.status === "failed") ? "，有步骤需要关注" : ""}</div>}
+    {!lobbyAssistant && message.tools.length > 0 && <div className="main-agent-tools">{message.tools.map((tool) => <ChatToolCard tool={tool} key={tool.id} />)}</div>}
     {!system && !message.id.startsWith("optimistic-") && <div className="message-actions"><button onClick={() => onReply(message)}><CornerUpLeft />回复</button></div>}
   </article>;
 }
@@ -798,6 +815,17 @@ function elapsedTime(value: string): string { const started = new Date(value.inc
 function runDuration(run: ExecutionRunSummary): string { const start = run.startedAt ?? run.dispatchedAt ?? run.createdAt; const end = run.completedAt; if (!end) return ["queued", "dispatched", "running"].includes(run.status) ? `已持续 ${elapsedTime(start)}` : "未记录结束时间"; const startMs = new Date(start.includes("T") ? start : `${start.replace(" ", "T")}Z`).getTime(); const endMs = new Date(end.includes("T") ? end : `${end.replace(" ", "T")}Z`).getTime(); const seconds = Math.max(0, Math.floor((endMs - startMs) / 1000)); return seconds < 60 ? `${seconds} 秒` : seconds < 3600 ? `${Math.floor(seconds / 60)} 分钟 ${seconds % 60} 秒` : `${Math.floor(seconds / 3600)} 小时 ${Math.floor(seconds % 3600 / 60)} 分钟`; }
 function activityText(action: string): string { const labels: Record<string, string> = { "issue.created": "创建了 Issue", "issue.updated": "更新了 Issue", "issue.progress_synced": "执行进度已自动同步", "issue.accepted": "验收通过并正式交付", "issue.rejected": "驳回验收并重新执行", "comment.created": "添加了评论", "agent.created": "创建了 Agent", "agent.updated": "更新了 Agent", "agent.restored": "恢复了 Agent", "project.created": "创建了项目", "project.updated": "更新了项目", "project.progress_synced": "项目进度已自动同步", "task.completed": "完成了 Task", "task.failed": "Task 执行失败", "task.cancelled": "取消了 Task", "task.retried": "重新执行 Task" }; return labels[action] ?? action.replaceAll(".", " · "); }
 function formatPayload(payload: unknown): string { if (typeof payload === "string") return payload; return JSON.stringify(payload, null, 2); }
+function cleanAgentMessage(value: string): string {
+  const trimmed = value.trim();
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const message = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>).message : undefined;
+    if (typeof message === "string") return message;
+    if (Array.isArray(parsed) || (parsed && typeof parsed === "object")) return "主 Agent 已完成工作步骤，执行进度见上方。";
+  } catch { /* 普通文本 */ }
+  const clean = trimmed.replace(/<longcat_tool_call>[\s\S]*?<\/longcat_tool_call>/gi, "").replace(/```[\s\S]*?```/g, "").replace(/(?:Use|Running)\s+\w+\s*\n[\s\S]*?(?=\n\n(?:Use|Running)\s+\w|$)/gi, "").replace(/\s+/g, " ").trim();
+  return clean || "主 Agent 正在处理请求，执行进度见上方。";
+}
 function compactOrchestrationSummary(value: string | null): string {
   const clean = (value ?? "主 Agent 正在整理工作计划").replace(/<longcat_tool_call>[\s\S]*?<\/longcat_tool_call>/gi, "").replace(/```[\s\S]*?```/g, "").replace(/`[^`]+`/g, "").replace(/\s+/g, " ").trim();
   return clean.length > 96 ? `${clean.slice(0, 96)}…` : clean;

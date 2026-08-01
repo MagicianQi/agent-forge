@@ -738,9 +738,11 @@ export class AgentForgeRepository {
       if (!exists) throw new ConflictError("编排节点依赖不存在");
       if (dependency === id) throw new ConflictError("编排节点不能依赖自身");
     }
-    if (input.agentId) this.assertAgentInWorkspace(input.agentId, run.workspaceId);
-    const now = timestamp();
     const nodeType = input.type ?? "task";
+    if (nodeType === "task" && (!input.issueId || !input.agentId)) throw new ConflictError("任务编排节点必须同时关联 Issue 和负责人 Agent");
+    if (input.agentId) this.assertAgentInWorkspace(input.agentId, run.workspaceId);
+    if (input.issueId && this.getIssue(input.issueId).workspaceId !== run.workspaceId) throw new ConflictError("编排节点 Issue 不属于当前工作区");
+    const now = timestamp();
     this.sqlite.transaction(() => {
       this.sqlite.prepare("INSERT INTO orchestration_node (id,run_id,issue_id,title,description,type,status,priority,agent_id,parallel,created_at,updated_at) VALUES (?,?,?,?,?,?,?, ?,?,?,?,?)").run(id, run.id, input.issueId ?? null, input.title.trim(), input.description ?? null, nodeType, dependencies.length ? "planned" : "ready", input.priority ?? 0, input.agentId ?? null, input.parallel ? 1 : 0, now, now);
       const edge = this.sqlite.prepare("INSERT INTO orchestration_edge (run_id,from_node_id,to_node_id) VALUES (?,?,?)");
@@ -753,6 +755,11 @@ export class AgentForgeRepository {
     const row = this.sqlite.prepare("SELECT * FROM orchestration_node WHERE id=?").get(id) as Row | undefined;
     if (!row) throw new NotFoundError("编排节点不存在");
     return this.mapOrchestrationNode(row);
+  }
+
+  getOrchestrationNodeByTask(taskId: string): OrchestrationNode | null {
+    const row = this.sqlite.prepare("SELECT * FROM orchestration_node WHERE task_id=?").get(taskId) as Row | undefined;
+    return row ? this.mapOrchestrationNode(row) : null;
   }
 
   listOrchestrationNodes(runId: string): OrchestrationNode[] {
@@ -1673,17 +1680,40 @@ export class AgentForgeRepository {
     const column = status === "dispatched" ? "dispatched_at" : status === "running" ? "started_at" : ["completed", "failed", "cancelled"].includes(status) ? "completed_at" : null;
     this.sqlite.prepare(`UPDATE task SET status=?, error=COALESCE(?, error)${column ? `, ${column}=?` : ""} WHERE id=?`).run(...(column ? [status, error, timestamp(), id] : [status, error, id]));
     this.insertTaskEvents(id, [{ type: "task_lifecycle", payload: { status, ...(error ? { error } : {}) } }]);
-    const orchestrationNode = this.sqlite.prepare("SELECT id FROM orchestration_node WHERE task_id=?").get(id) as Row | undefined;
+    const orchestrationNode = this.sqlite.prepare("SELECT id,run_id FROM orchestration_node WHERE task_id=?").get(id) as Row | undefined;
     if (orchestrationNode && status === "completed") this.updateOrchestrationNode(orchestrationNode.id, { status: "review", reviewStatus: "pending" });
-    if (orchestrationNode && ["failed", "cancelled"].includes(status)) this.updateOrchestrationNode(orchestrationNode.id, { status: status === "failed" ? "failed" : "cancelled", error });
+    if (orchestrationNode && ["failed", "cancelled"].includes(status)) {
+      this.updateOrchestrationNode(orchestrationNode.id, { status: status === "failed" ? "failed" : "cancelled", reviewStatus: status === "failed" ? "failed" : "skipped", error });
+      if (status === "failed") this.updateOrchestrationRun(orchestrationNode.run_id, { status: "blocked", phase: "review", summary: "Worker 执行失败，等待主 Agent 决策", error });
+    }
     const task = this.sqlite.prepare("SELECT issue_id FROM task WHERE id=?").get(id) as Row | undefined;
     if (task) this.syncIssueProgress(task.issue_id);
   }
   saveTaskSession(id: string, sessionId: string | null, workDir: string): void { this.sqlite.prepare("UPDATE task SET session_id=?, work_dir=? WHERE id=?").run(sessionId, workDir, id); }
   recoverOrphans(): number {
-    const result = this.sqlite.prepare("UPDATE task SET status='failed', error='daemon restarted while task was active', completed_at=? WHERE status IN ('dispatched','running')").run(timestamp());
-    this.sqlite.prepare("UPDATE agent SET status='idle' WHERE status='working' AND deleted_at IS NULL").run();
-    return result.changes;
+    const now = timestamp();
+    const active = this.sqlite.prepare("SELECT id FROM task WHERE deleted_at IS NULL AND status IN ('dispatched','running')").all() as Row[];
+    const queuedNodeTasks = this.sqlite.prepare("SELECT t.id task_id,n.id node_id FROM task t JOIN orchestration_node n ON n.task_id=t.id WHERE t.deleted_at IS NULL AND t.status='queued' AND n.status='running'").all() as Row[];
+    const recover = this.sqlite.transaction(() => {
+      for (const task of active) {
+        this.sqlite.prepare("UPDATE task SET status='failed', error='daemon restarted while task was active', completed_at=? WHERE id=?").run(now, task.id);
+        this.sqlite.prepare("INSERT INTO task_event (id,task_id,event_type,payload,created_at) VALUES (?,?,?,?,?)").run(crypto.randomUUID(), task.id, "task_lifecycle", JSON.stringify({ status: "failed", error: "daemon restarted while task was active" }), now);
+        const node = this.sqlite.prepare("SELECT id FROM orchestration_node WHERE task_id=?").get(task.id) as Row | undefined;
+        if (node) {
+          this.sqlite.prepare("UPDATE orchestration_node SET status='failed',review_status='failed',error=?,updated_at=? WHERE id=?").run("daemon restarted while task was active", now, node.id);
+          const runLink = this.sqlite.prepare("SELECT run_id FROM orchestration_node WHERE id=?").get(node.id) as Row | undefined;
+          const run = runLink ? this.sqlite.prepare("SELECT status FROM orchestration_run WHERE id=?").get(runLink.run_id) as Row | undefined : undefined;
+          if (runLink && run && ["planning", "queued", "running"].includes(run.status)) this.sqlite.prepare("UPDATE orchestration_run SET status='blocked',phase='review',summary=?,error=?,updated_at=? WHERE id=?").run("Worker 状态已失效，等待主 Agent 决策", "daemon restarted while task was active", now, runLink.run_id);
+        }
+      }
+      for (const task of queuedNodeTasks) {
+        this.sqlite.prepare("UPDATE task SET status='cancelled', error='orchestration dispatch was interrupted; task will be recreated', completed_at=? WHERE id=?").run(now, task.task_id);
+        this.sqlite.prepare("UPDATE orchestration_node SET status='ready',task_id=NULL,review_status='pending',error=NULL,updated_at=? WHERE id=?").run(now, task.node_id);
+      }
+      this.sqlite.prepare("UPDATE agent SET status='idle' WHERE status='working' AND deleted_at IS NULL").run();
+    });
+    recover();
+    return active.length + queuedNodeTasks.length;
   }
 
   private assertAgentInWorkspace(agentId: string, workspaceId: string): void {
@@ -1769,15 +1799,19 @@ function mapWorkspace(row: Row): Workspace { return { id: row.id, name: row.name
 function mapProject(row: Row): Project { return { id: row.id, workspaceId: row.workspace_id, title: row.title, description: row.description ?? null, sourcePath: row.source_path ?? null, repositoryMode: row.repository_mode ?? null, baseBranch: row.base_branch ?? null, gitReady: Boolean(row.source_path && row.repository_mode && row.base_branch), status: row.status, leadType: row.lead_type ?? null, leadId: row.lead_id ?? null, createdAt: row.created_at, deletedAt: row.deleted_at ?? null, deletedByType: row.deleted_by_type ?? null, issueCount: Number(row.issue_count ?? 0), completedCount: Number(row.completed_count ?? 0) }; }
 function mapAgent(row: Row): Agent { return { id: row.id, workspaceId: row.workspace_id, name: row.name, provider: row.provider, model: row.model, contextWindow: Number(row.context_window), instructions: row.instructions ?? null, taskAffinity: row.task_affinity ?? null, status: row.status, runtimeConfig: parseJson(row.runtime_config, {}), createdAt: row.created_at, deletedAt: row.deleted_at ?? null, isPrimary: Boolean(row.is_primary), quota: { planType: row.plan_type ?? "unlimited", quotaUsed: Number(row.quota_used ?? 0), quotaLimit: row.quota_limit === null || row.quota_limit === undefined ? null : Number(row.quota_limit) }, activeTaskCount: Number(row.active_task_count ?? 0) }; }
 function mapPrimaryAgentConfig(row: Row): PrimaryAgentConfig {
+  const discussion = parseJson<Partial<PrimaryAgentConfig["discussion"]>>(row.discussion_json, {});
+  const planning = parseJson<Partial<PrimaryAgentConfig["planning"]>>(row.planning_json, {});
+  const review = parseJson<Partial<PrimaryAgentConfig["review"]>>(row.review_json, {});
+  const monitoring = parseJson<Partial<PrimaryAgentConfig["monitoring"]>>(row.monitoring_json, {});
   return {
     agentId: row.agent_id,
-    systemContext: row.system_context ?? "",
+    systemContext: row.system_context || "负责理解需求、检查项目、制定方案、拆分 Issue、派发 Worker、监控执行、审查结果和最终验收。",
     skills: parseJson(row.skills_json, []),
     tools: parseJson(row.tools_json, {}),
-    discussion: parseJson(row.discussion_json, { requiredQuestions: [], cutoff: "", autoProceed: true }),
-    planning: parseJson(row.planning_json, { defaultConcurrency: "serial", requiredFields: [] }),
-    review: parseJson(row.review_json, { nodeReview: "always", finalReview: true, maxRetries: 1 }),
-    monitoring: parseJson(row.monitoring_json, { timeoutMinutes: 60, escalateAfterFailures: 2, pauseOnBlocked: true }),
+    discussion: { requiredQuestions: [], cutoff: "项目路径、目标、范围和验收标准明确后进入执行", autoProceed: true, ...discussion },
+    planning: { defaultConcurrency: "serial", requiredFields: ["title", "description", "priority", "agentId", "issueId"], ...planning },
+    review: { nodeReview: "always", finalReview: true, maxRetries: 1, ...review },
+    monitoring: { timeoutMinutes: 60, escalateAfterFailures: 2, pauseOnBlocked: true, ...monitoring },
     version: Number(row.version ?? 1),
     updatedAt: row.updated_at,
   };

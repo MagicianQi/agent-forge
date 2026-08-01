@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { resolve, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,7 +17,7 @@ type PlannedTool = { name: MainAgentToolName; arguments: Record<string, unknown>
 type PlannedResponse = { message: string; tools: PlannedTool[] };
 
 const TOOL_NAMES = new Set<MainAgentToolName | "switch_mode" | "compress_project_history">([
-  "list_skills", "read_skill", "inspect_task",
+  "list_skills", "read_skill", "inspect_task", "inspect_project",
   "list_projects", "list_issues", "list_agents", "inspect_issue", "create_project", "load_project",
   "create_issue", "update_issue", "assign_issue", "message_agent", "split_issue", "accept_issue", "reject_issue",
   "switch_mode", "compress_project_history", "create_orchestration_node", "inspect_orchestration", "review_orchestration_node", "control_orchestration",
@@ -47,6 +48,8 @@ export class MainAgentService {
     const autoProceed = this.repository.getPrimaryAgentConfig(workspaceId)?.discussion.autoProceed !== false;
 
     try {
+      const bootstrap = await this.bootstrapRequest(workspaceId, content, assistantPending.id, run.id);
+      if (bootstrap.length) prompt += `\n\n主 Agent 预处理结果（不要重复执行已完成的操作）：\n${JSON.stringify(bootstrap)}`;
       for (let round = 0; round < 6; round += 1) {
         const response = await this.runner({ agent, prompt, sessionId });
         sessionId = response.sessionId ?? sessionId;
@@ -62,29 +65,20 @@ export class MainAgentService {
           break;
         }
 
-        const results: Array<{ name: string; ok: boolean; result: unknown }> = [];
-        for (const plannedTool of planned.tools.slice(0, 8)) {
-          const call = this.repository.createMainAgentToolCall(assistantPending.id, plannedTool.name, plannedTool.arguments);
-          this.emit("main_agent.tool.started", { workspaceId, messageId: assistantPending.id, toolCallId: call.id, name: plannedTool.name });
-          try {
-            const result = await this.executeTool(workspaceId, plannedTool.name, { ...plannedTool.arguments, runId: run.id });
-            this.repository.completeMainAgentToolCall(call.id, result);
-            results.push({ name: plannedTool.name, ok: true, result });
-            this.emit("main_agent.tool.completed", { workspaceId, messageId: assistantPending.id, toolCallId: call.id, name: plannedTool.name });
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            this.repository.completeMainAgentToolCall(call.id, { error: message }, true);
-            results.push({ name: plannedTool.name, ok: false, result: { error: message } });
-            this.emit("main_agent.tool.failed", { workspaceId, messageId: assistantPending.id, toolCallId: call.id, name: plannedTool.name, error: message });
-          }
-        }
+        const results = await this.executeToolBatch(workspaceId, assistantPending.id, run.id, planned.tools.slice(0, 8));
         prompt = `以下是你刚才请求的 AgentForge 工具执行结果：\n${JSON.stringify(results)}\n\n请根据结果继续处理。若目标已完成，请给出清晰简短的最终答复并将 tools 设为空数组；若必须继续调用工具，可再给出 tools。仍然只输出约定的 JSON。`;
       }
       const assistant = this.repository.completeMainAgentMessage(assistantPending.id, finalText || "操作已处理。", sessionId);
       const nodes = this.repository.listOrchestrationNodes(run.id);
       const currentRun = this.repository.getOrchestrationRun(run.id);
       if (!["paused", "cancelled"].includes(currentRun.status)) {
-        this.repository.updateOrchestrationRun(run.id, { status: nodes.length ? "running" : "completed", phase: nodes.length ? "execution" : "completed", summary: finalText || "操作已处理。" });
+        const actionableWithoutPlan = !nodes.length && isActionableRequest(content);
+        this.repository.updateOrchestrationRun(run.id, {
+          status: nodes.length ? "running" : actionableWithoutPlan ? "blocked" : "completed",
+          phase: nodes.length ? "execution" : actionableWithoutPlan ? "planning" : "completed",
+          error: actionableWithoutPlan ? "主 Agent 未形成可执行计划" : null,
+          summary: finalText || (actionableWithoutPlan ? "需求已理解，但尚未形成可执行计划。" : "操作已处理。"),
+        });
       }
       this.emit("main_agent.message.completed", { workspaceId, messageId: assistant.id });
       return { user, assistant };
@@ -100,6 +94,51 @@ export class MainAgentService {
     }
   }
 
+  private async executeToolBatch(workspaceId: string, messageId: string, runId: string, plannedTools: PlannedTool[]): Promise<Array<{ name: string; ok: boolean; result: unknown }>> {
+    const results: Array<{ name: string; ok: boolean; result: unknown }> = [];
+    for (const plannedTool of plannedTools) {
+      const call = this.repository.createMainAgentToolCall(messageId, plannedTool.name, plannedTool.arguments);
+      this.emit("main_agent.tool.started", { workspaceId, messageId, toolCallId: call.id, name: plannedTool.name });
+      try {
+        const result = await this.executeTool(workspaceId, plannedTool.name, { ...plannedTool.arguments, runId });
+        this.repository.completeMainAgentToolCall(call.id, result);
+        results.push({ name: plannedTool.name, ok: true, result });
+        this.emit("main_agent.tool.completed", { workspaceId, messageId, toolCallId: call.id, name: plannedTool.name });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.repository.completeMainAgentToolCall(call.id, { error: message }, true);
+        results.push({ name: plannedTool.name, ok: false, result: { error: message } });
+        this.emit("main_agent.tool.failed", { workspaceId, messageId, toolCallId: call.id, name: plannedTool.name, error: message });
+      }
+    }
+    return results;
+  }
+
+  private async bootstrapRequest(workspaceId: string, content: string, messageId: string, runId: string): Promise<Array<{ name: string; ok: boolean; result: unknown }>> {
+    const sourcePath = explicitProjectPath(content);
+    if (!sourcePath || !/(加载|导入|绑定|探索|方案|实现|开发|执行)/u.test(content)) return [];
+    const existing = this.repository.listProjects(workspaceId).find((project) => project.sourcePath === sourcePath);
+    const first = await this.executeToolBatch(workspaceId, messageId, runId, [{ name: existing ? "inspect_project" : "load_project", arguments: existing ? { projectId: existing.id } : { sourcePath } }]);
+    const loaded = first.find((item) => item.ok && (item.name === "load_project" || item.name === "inspect_project"));
+    const project = loaded?.result && typeof loaded.result === "object" ? loaded.result as { project?: { id: string }; id?: string } : null;
+    const projectId = project?.project?.id ?? project?.id;
+    if (!projectId || !/(探索|方案|实现|开发|执行)/u.test(content)) return first;
+    const agents = await this.executeToolBatch(workspaceId, messageId, runId, [{ name: "list_agents", arguments: {} }]);
+    const agentList = agents[0]?.ok && Array.isArray(agents[0].result) ? agents[0].result as Array<{ id: string; isPrimary?: boolean; status?: string }> : [];
+    const worker = agentList.find((agent) => !agent.isPrimary && agent.status !== "offline");
+    if (!worker) return [...first, ...agents];
+    const exploration = await this.executeToolBatch(workspaceId, messageId, runId, [{ name: "create_issue", arguments: {
+      projectId,
+      title: "探索项目结构与实现方案",
+      description: `只读检查项目结构、技术栈、现有能力和实现风险，并给出可执行方案。原始请求：${content}`,
+      executionMode: "read_only",
+      assigneeId: worker.id,
+      priority: "high",
+      acceptanceCriteria: ["输出项目现状与技术栈", "输出推荐实现方案及风险"],
+    } }]);
+    return [...first, ...agents, ...exploration];
+  }
+
   private initialPrompt(workspaceId: string, content: string, runId: string): string {
     const projects = this.repository.listProjects(workspaceId).map((project) => ({ id: project.id, title: project.title, path: project.sourcePath, status: project.status }));
     const agents = this.repository.listAgents(workspaceId).map((agent) => ({ id: agent.id, name: agent.name, provider: agent.provider, model: agent.model, status: agent.status, isPrimary: agent.isPrimary }));
@@ -111,6 +150,7 @@ export class MainAgentService {
       `本次编排运行 ID：${runId}\n系统上下文：${config?.systemContext || "按用户目标负责澄清、规划、派发、监控、审查和验收。"}\nSkills：${JSON.stringify(config?.skills ?? [])}\n工具权限：${JSON.stringify(config?.tools ?? {})}\n讨论规则：${JSON.stringify(config?.discussion ?? {})}\n计划规则：${JSON.stringify(config?.planning ?? {})}\n审查规则：${JSON.stringify(config?.review ?? {})}\n监控规则：${JSON.stringify(config?.monitoring ?? {})}\n\n` +
       `工具：\n` +
       `- list_skills {}\n- read_skill {name}\n- inspect_task {taskId}\n- list_projects {}\n- list_issues {projectId?,status?,search?}\n- list_agents {}\n- inspect_issue {issueId}\n` +
+      `- list_skills {}\n- read_skill {name}\n- inspect_task {taskId}\n- inspect_project {projectId}\n- list_projects {}\n- list_issues {projectId?,status?,search?}\n- list_agents {}\n- inspect_issue {issueId}\n` +
       `- create_project {title,description?}\n- load_project {sourcePath,description?,initializeNonGit?}\n` +
       `- create_issue {projectId?,title,description?,priority?,executionMode?,assigneeId?,acceptanceCriteria?}\n` +
       `- update_issue {issueId,title?,description?,priority?,status?,executionMode?}\n- assign_issue {issueId,agentId}\n` +
@@ -175,6 +215,15 @@ export class MainAgentService {
       if (issue.workspaceId !== workspaceId) throw new ConflictError("Task 不属于当前工作区");
       return { task, execution: this.repository.getExecutionRun(taskId) };
     }
+    if (name === "inspect_project") {
+      const projectId = requiredString(args.projectId, "projectId");
+      const project = this.repository.getProject(projectId);
+      if (project.workspaceId !== workspaceId) throw new ConflictError("项目不属于当前工作区");
+      if (!project.sourcePath) return { project, preflight: null, files: [] };
+      const preflight = await this.workflow.git.preflight(project.sourcePath);
+      const files = await listProjectFiles(project.sourcePath);
+      return { project, preflight, files };
+    }
     if (name === "list_projects") return this.repository.listProjects(workspaceId);
     if (name === "list_agents") return this.repository.listAgents(workspaceId).map(({ runtimeConfig: _runtimeConfig, ...agent }) => agent);
     if (name === "list_issues") return this.repository.listIssues(workspaceId, { projectId: optionalString(args.projectId), status: optionalString(args.status), search: optionalString(args.search) }).slice(0, 100);
@@ -191,7 +240,10 @@ export class MainAgentService {
       const issue = await this.workflow.createIssue(this.issueInput(workspaceId, { ...args, assigneeId: undefined }));
       if (assigneeId) {
         const runId = requiredString(args.runId, "runId");
-        this.repository.createOrchestrationNode({ runId, issueId: issue.id, title: `执行 Issue：${issue.title}`, description: issue.description ?? undefined, agentId: this.resolveAgent(workspaceId, assigneeId).id, type: "task", priority: 0 });
+        const agent = this.resolveAgent(workspaceId, assigneeId);
+        const assigned = this.repository.updateIssue(issue.id, { assigneeId: agent.id });
+        this.repository.createOrchestrationNode({ runId, issueId: assigned.id, title: `执行 Issue：${assigned.title}`, description: assigned.description ?? undefined, agentId: agent.id, type: "task", priority: 0 });
+        return assigned;
       }
       return issue;
     }
@@ -304,6 +356,18 @@ export class MainAgentService {
 
 function isActionableRequest(content: string): boolean {
   return /(创建|实现|修复|开发|执行|规划|拆分|指派|检查|优化|测试|任务|需求|方案|安排|修改|重构|部署)/u.test(content);
+}
+
+function explicitProjectPath(content: string): string | null {
+  const match = content.match(/\/(?:[^\s"'，。！？、；：()（）\u4e00-\u9fff]+\/)*[^\s"'，。！？、；：()（）\u4e00-\u9fff]+/u);
+  if (!match) return null;
+  const candidate = match[0].replace(/[.,，。！？、；：]+$/u, "");
+  return existsSync(candidate) ? resolve(candidate) : candidate;
+}
+
+async function listProjectFiles(sourcePath: string): Promise<string[]> {
+  const entries = await readdir(sourcePath, { withFileTypes: true });
+  return entries.filter((entry) => ![".git", "node_modules", "dist", "build", ".venv"].includes(entry.name)).slice(0, 80).map((entry) => entry.name + (entry.isDirectory() ? "/" : ""));
 }
 
 export function createMainAgentRunner(modelCatalog: ProviderModelCatalog): MainAgentRunner {

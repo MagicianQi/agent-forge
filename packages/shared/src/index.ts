@@ -301,6 +301,7 @@ export type MainAgentToolName =
   | "list_skills"
   | "read_skill"
   | "inspect_task"
+  | "inspect_project"
   | "list_projects"
   | "list_issues"
   | "list_agents"

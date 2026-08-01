@@ -82,7 +82,7 @@ describe("项目多 Agent 聊天室", () => {
     expect(screen.queryByLabelText("移除 Issue 上下文")).not.toBeInTheDocument();
   });
 
-  it("renders public Agent conversation and tools without a dashboard side panel", async () => {
+  it("renders public Agent conversation as progress without a dashboard side panel", async () => {
     __resetStores();
     const agent = makeAgent({ id: "builder", name: "实现 Agent" });
     __seedAgents([agent]);
@@ -93,7 +93,8 @@ describe("项目多 Agent 聊天室", () => {
     __seedTasks([makeTask({ issueTitle: "正在实现", status: "running", agentName: "builder" }), makeTask({ issueTitle: "构建失败", status: "failed", error: "test failed" })]);
     renderApp({ route: "/" });
     expect(await screen.findByText("项目状态正常。")).toBeInTheDocument();
-    expect(screen.getByText("查看项目")).toBeInTheDocument();
+    expect(screen.getByText(/主 Agent 已完成 1 个工作步骤/)).toBeInTheDocument();
+    expect(screen.queryByText("查看项目")).not.toBeInTheDocument();
     expect(screen.queryByText("当前运行与异常")).not.toBeInTheDocument();
     expect(screen.queryByText("正在实现")).not.toBeInTheDocument();
     expect(screen.queryByText("构建失败")).not.toBeInTheDocument();
@@ -101,28 +102,27 @@ describe("项目多 Agent 聊天室", () => {
     expect(screen.queryByLabelText("选择响应 Agent")).not.toBeInTheDocument();
   });
 
-  it("explains tool requests and results before exposing raw interface data", async () => {
+  it("keeps raw tool request and response data out of the workspace lobby", async () => {
     __resetStores();
     __seedChatMessages([makeChatMessage({ sequence: 1, authorName: "主 Agent", content: "已读取项目。", tools: [makeChatToolCall({ name: "list_projects", arguments: { workspaceId: "workspace-1" }, result: [{ id: "project-1", title: "AgentForge" }] })] })]);
     renderApp({ route: "/" });
-    expect(await screen.findByText("读取当前工作区的项目清单和 Git 状态。")).toBeInTheDocument();
-    expect(screen.getByText("请求")).toBeInTheDocument();
-    expect(screen.getByText("返回")).toBeInTheDocument();
-    expect(screen.getByText("共 1 项")).toBeInTheDocument();
-    expect(screen.getByText("查看原始接口数据")).toBeInTheDocument();
+    expect(await screen.findByText("已读取项目。")).toBeInTheDocument();
+    expect(screen.getByText(/主 Agent 已完成 1 个工作步骤/)).toBeInTheDocument();
+    expect(screen.queryByText("请求")).not.toBeInTheDocument();
+    expect(screen.queryByText("返回")).not.toBeInTheDocument();
+    expect(screen.queryByText("查看原始接口数据")).not.toBeInTheDocument();
   });
 
-  it("renders Longcat XML tool calls as collapsed tool cards", async () => {
+  it("removes Longcat XML tool calls from the workspace lobby", async () => {
     __resetStores();
     const agent = makeAgent({ id: "longcat", name: "longcat" });
     const rawToolCall = '<longcat_tool_call>Bash <longcat_arg_key>command</longcat_arg_key> <longcat_arg_value>git branch -a | grep -E "0070701d|c27553e3" || echo "No matching branches found"</longcat_arg_value> <longcat_arg_key>description</longcat_arg_key> <longcat_arg_value>Check if work branches for the two issues still exist</longcat_arg_value> </longcat_tool_call>';
     __seedAgents([agent]);
     __seedChatMessages([makeChatMessage({ sequence: 1, authorAgentId: agent.id, authorName: agent.name, content: rawToolCall })]);
     renderApp({ route: "/" });
-    const toolCard = await screen.findByText("Bash");
-    expect(toolCard.closest("details")).toHaveClass("inline-tool-call");
-    expect(screen.getAllByText(/git branch -a \| grep/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText("Check if work branches for the two issues still exist").some((element) => element.closest("details")?.open)).toBe(false);
+    expect(await screen.findByText("主 Agent 正在处理请求，执行进度见上方。")).toBeInTheDocument();
+    expect(screen.queryByText("Bash")).not.toBeInTheDocument();
+    expect(screen.queryByText(/git branch -a \| grep/)).not.toBeInTheDocument();
     expect(screen.queryByText(/<longcat_tool_call>/)).not.toBeInTheDocument();
   });
 
@@ -137,8 +137,8 @@ describe("项目多 Agent 聊天室", () => {
     renderApp({ route: "/" });
     const userMessage = await screen.findByText("当前 Issue");
     expect(userMessage.closest("article")).toHaveClass("main-agent-message", "user");
-    expect(screen.getByRole("heading", { name: "当前状态" })).toBeInTheDocument();
-    expect(screen.getByText("pnpm test")).toBeInTheDocument();
+    expect(screen.getByText(/当前状态/)).toBeInTheDocument();
+    expect(screen.queryByText("pnpm test")).not.toBeInTheDocument();
   });
 
   it("shows the user message immediately and routes with an explicit mention", async () => {

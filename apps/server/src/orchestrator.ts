@@ -59,7 +59,14 @@ export class Orchestrator {
     try {
       for (const workspace of this.repository.listWorkspaces()) {
         const created = this.repository.dispatchReadyOrchestrationNodes(workspace.id);
-        for (const task of created) this.events.emit("task.created", task);
+        for (const task of created) {
+          this.events.emit("task.created", task);
+          const node = this.repository.getOrchestrationNodeByTask(task.id);
+          if (node) {
+            this.events.emit("orchestration.node.updated", node);
+            this.events.emit("orchestration.run.updated", this.repository.getOrchestrationRun(node.runId));
+          }
+        }
       }
       for (const task of this.repository.queuedTasks()) {
         if (this.running.size >= (this.options.maxConcurrent ?? 10)) break;
@@ -224,6 +231,26 @@ export class Orchestrator {
     if (this.repository.activeTaskCount(agent.id) === 0) this.repository.updateAgentStatus(agent.id, "idle");
     const finalTask = this.repository.getTask(task.id);
     const resultSummary = this.repository.getExecutionRun(task.id).resultSummary;
+    const orchestrationNode = this.repository.getOrchestrationNodeByTask(task.id);
+    if (orchestrationNode) {
+      if (finalTask.status === "completed") {
+        const updatedNode = this.repository.updateOrchestrationNode(orchestrationNode.id, { status: "review", reviewStatus: "pending", result: resultSummary });
+        const run = this.repository.getOrchestrationRun(orchestrationNode.runId);
+        const updatedRun = !["paused", "cancelled", "failed"].includes(run.status)
+          ? this.repository.updateOrchestrationRun(run.id, { status: "running", phase: "review", summary: "Worker 已完成，等待主 Agent 审查" })
+          : run;
+        this.events.emit("orchestration.node.updated", updatedNode);
+        this.events.emit("orchestration.run.updated", updatedRun);
+      } else if (finalTask.status === "failed") {
+        const updatedNode = this.repository.updateOrchestrationNode(orchestrationNode.id, { status: "failed", reviewStatus: "failed", error: finalTask.error ?? "Worker 执行失败", result: resultSummary });
+        const run = this.repository.getOrchestrationRun(orchestrationNode.runId);
+        const updatedRun = !["paused", "cancelled"].includes(run.status)
+          ? this.repository.updateOrchestrationRun(run.id, { status: "blocked", phase: "review", error: finalTask.error ?? "Worker 执行失败", summary: "Worker 执行失败，等待主 Agent 决策" })
+          : run;
+        this.events.emit("orchestration.node.updated", updatedNode);
+        this.events.emit("orchestration.run.updated", updatedRun);
+      }
+    }
     const conversationResult = resultSummary || (finalTask.status === "completed" ? "已完成这轮执行。" : `执行${finalTask.status === "cancelled" ? "已取消" : "失败"}：${finalTask.error ?? "未返回结果"}`);
     this.repository.completeAgentConversationForTask(task.id, conversationResult, sessionId, finalTask.status === "failed" ? finalTask.error : null);
     for (const message of this.repository.completeChatTaskConversation(task.id, conversationResult, finalTask.status === "failed")) this.events.emit("chat.message.created", message);

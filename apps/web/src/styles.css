@@ -285,17 +285,30 @@ p { text-wrap: pretty; }
 .primary-agent-mode.active { color:var(--accent); border-color:var(--accent-soft); }
 .primary-agent-mode.active i { background:var(--accent); animation:primary-agent-mode-pulse 1.5s ease-in-out infinite; }
 @keyframes primary-agent-mode-pulse { 0%,100% { opacity:.45; transform:scale(.85); } 50% { opacity:1; transform:scale(1); } }
-.orchestration-strip { display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:18px; padding:12px 18px; border-bottom:1px solid var(--line); background:var(--surface-2); }
+.orchestration-strip { position:relative; z-index:0; width:min(100%,780px); margin:0 auto 18px; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px 18px; padding:12px 14px; border:1px solid var(--line); border-radius:10px; background:var(--surface-2); box-shadow:var(--shadow-sm); }
 .orchestration-summary { min-width:0; display:grid; gap:3px; }
 .orchestration-kicker { display:flex; align-items:center; gap:6px; color:var(--accent); font-size:8px; font-weight:750; text-transform:uppercase; letter-spacing:.06em; }
 .orchestration-live-dot { width:6px; height:6px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
 .orchestration-summary strong { font-size:11px; }
+.orchestration-summary > span:last-child { min-width:0; overflow:hidden; color:var(--muted); font-size:8.5px; line-height:1.4; text-overflow:ellipsis; white-space:nowrap; }
 .orchestration-summary p { min-width:0; margin:0; overflow:hidden; color:var(--muted); font-size:8.5px; line-height:1.4; text-overflow:ellipsis; white-space:nowrap; }
 .orchestration-progress { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:5px; }
 .orchestration-progress > span { display:inline-flex; align-items:baseline; gap:4px; padding:4px 7px; border:1px solid var(--line); border-radius:7px; color:var(--muted); background:var(--surface); font-size:8px; white-space:nowrap; }
 .orchestration-progress > span b { color:var(--text); font-size:10px; font-variant-numeric:tabular-nums; }
 .orchestration-actions { display:flex; align-items:center; justify-content:flex-end; gap:5px; }
 .orchestration-actions .button { white-space:nowrap; }
+.orchestration-node-list { grid-column:1/-1; display:grid; gap:5px; padding-top:8px; border-top:1px solid var(--line); }
+.orchestration-node { min-width:0; display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:8px; padding:6px 0; }
+.orchestration-node-state { width:7px; height:7px; border:2px solid var(--muted); border-radius:50%; background:transparent; }
+.orchestration-node.running .orchestration-node-state, .orchestration-node.review .orchestration-node-state { border-color:var(--accent); background:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+.orchestration-node.completed .orchestration-node-state { border-color:var(--success); background:var(--success); }
+.orchestration-node.failed .orchestration-node-state, .orchestration-node.blocked .orchestration-node-state { border-color:var(--danger); background:var(--danger); }
+.orchestration-node-main { min-width:0; display:grid; gap:2px; }
+.orchestration-node-main strong { overflow:hidden; font-size:9px; font-weight:700; text-overflow:ellipsis; white-space:nowrap; }
+.orchestration-node-main small { overflow:hidden; color:var(--muted); font-size:7.5px; text-overflow:ellipsis; white-space:nowrap; }
+.orchestration-node-status { color:var(--muted); font-size:8px; white-space:nowrap; }
+.message-progress-note { display:inline-flex; align-items:center; gap:5px; margin-top:8px; padding:5px 8px; border:1px solid var(--line); border-radius:7px; color:var(--muted); background:var(--surface-2); font-size:8px; }
+.message-progress-note svg { width:11px; height:11px; color:var(--accent); }
 .agent-card-actions { display:grid; grid-template-columns:1fr; gap:6px; align-items:stretch; }
 .config-summary { grid-column:1/-1; display:grid; grid-template-columns:auto 1fr; gap:6px 10px; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--surface-2); font-size:8px; }
 .config-summary strong { color:var(--text); }

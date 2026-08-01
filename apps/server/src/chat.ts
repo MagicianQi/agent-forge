@@ -9,7 +9,7 @@ type PlannedMention = { agentId: string; reason?: string };
 type PlannedChatResponse = { message: string; tools: PlannedTool[]; mentions: PlannedMention[]; memory: string | null };
 
 const CHAT_TOOL_NAMES = new Set<PlannedTool["name"]>([
-  "list_projects", "list_issues", "list_agents", "inspect_issue", "create_project", "load_project",
+  "list_projects", "list_issues", "list_agents", "inspect_project", "inspect_issue", "create_project", "load_project",
   "create_issue", "update_issue", "assign_issue", "message_agent", "split_issue", "accept_issue", "reject_issue",
   "search_chat_history",
 ]);

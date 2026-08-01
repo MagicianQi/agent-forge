@@ -90,6 +90,33 @@ describe("primary Agent orchestration", () => {
     expect(repository.updateOrchestrationNode(node.id, { status: "completed", reviewStatus: "passed", result: "验收通过" })).toMatchObject({ status: "completed", reviewStatus: "passed", result: "验收通过" });
     repository.close();
   });
+
+  it("requires task nodes to have an Issue and Worker Agent", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const run = repository.createOrchestrationRun(workspace.id);
+    expect(() => repository.createOrchestrationNode({ runId: run.id, title: "缺少负责人" })).toThrow("Issue 和负责人 Agent");
+    expect(repository.createOrchestrationNode({ runId: run.id, title: "讨论节点", type: "plan" })).toMatchObject({ type: "plan", issueId: null, agentId: null });
+    repository.close();
+  });
+
+  it("moves a completed orchestration task into primary-Agent review", () => {
+    const repository = new AgentForgeRepository({ path: ":memory:" });
+    const workspace = repository.ensureDefaultWorkspace();
+    repository.createAgent({ workspaceId: workspace.id, name: "lead", provider: "codex", model: "test", isPrimary: true });
+    const worker = repository.createAgent({ workspaceId: workspace.id, name: "worker", provider: "codex", model: "test" });
+    const project = repository.createProject({ workspaceId: workspace.id, title: "Review transition" });
+    const issue = repository.createIssue({ workspaceId: workspace.id, projectId: project.id, title: "执行", assigneeId: worker.id });
+    const run = repository.createOrchestrationRun(workspace.id);
+    const node = repository.createOrchestrationNode({ runId: run.id, title: "执行", issueId: issue.id, agentId: worker.id });
+    const task = repository.listTasks({ issueId: issue.id })[0]!;
+    repository.updateOrchestrationNode(node.id, { status: "running", taskId: task.id });
+    expect(repository.getOrchestrationNodeByTask(task.id)).toMatchObject({ id: node.id, status: "running" });
+    repository.updateOrchestrationNode(node.id, { status: "review", reviewStatus: "pending", result: "完成" });
+    expect(repository.getOrchestrationNode(node.id)).toMatchObject({ status: "review", reviewStatus: "pending" });
+    repository.close();
+  });
 });
 
 describe("agent soft deletion and history", () => {
